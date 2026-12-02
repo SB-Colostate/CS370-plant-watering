@@ -9,7 +9,7 @@
 set -eu
 BIN=${BIN:?BIN not set}
 RUNNER=${RUNNER:-}
-root=$(mktemp -d /tmp/plant-it-XXXXXX)
+root=$(mktemp -d "${TMPDIR:-/tmp}/plant-it-XXXXXX")   # TMPDIR=/dev/shm runs it on tmpfs
 pids=""
 cleanup() { for p in $pids; do kill -9 "$p" 2>/dev/null || true; done; rm -rf "$root"; }
 trap cleanup EXIT
@@ -50,11 +50,23 @@ wait_until 10 '[ "$(relay)" = 1 ]'                || fail "relay never switched 
 wait_until 40 '[ "$(count "DIAG ")" -ge 1 ]'       || fail "no diagnosis"
 log | grep -q 'DIAG OK'                            || { log | grep 'DIAG '; fail "diagnosis was not OK"; }
 [ "$(relay)" = 0 ]                                 || fail "relay still on after the watering"
-# The intent reached the log before the relay switched on.
-intent_s=$(log | awk '/WATER_INTENT/ { print $4; exit }')
+# The intent was logged before the relay switched on. Compare exact nanoseconds: plantctl prints
+# mono_s rounded to 1 ms, which made this fail whenever the save took under 0.5 ms (tmpfs).
+# So read the intent record from plant.plog itself. record.h: record i starts at byte 32*i, with
+# sensor_id at +2, flags at +3, seq (u32 LE) at +4 and mono_ns (u64 LE) at +8.
+# What this shows: water.c stamps an event just before saving it (fdatasync for the intent) and
+# only then passes the start to pump control, so a relay that switched on first fails here. It
+# cannot show the fdatasync itself (that needs a power cut, and on tmpfs it is a no-op).
+iseq=$(log | awk '/WATER_INTENT/ { print $1; exit }')
 on_ns=$(awk '$3 == "ON" { print $1; exit }' "$d/pump.sim.log")
-awk -v i="$intent_s" -v o="$on_ns" 'BEGIN { exit !(i * 1e9 <= o) }' || fail "relay on before the intent was saved"
-echo "1. full cycle: PASS ($(count WATER_INTENT) intent, DIAG OK, intent at ${intent_s}s before relay ON)"
+[ -n "$iseq" ] && [ -n "$on_ns" ] || fail "no WATER_INTENT in the log or no ON in pump.sim.log"
+rec() { od -An -v --endian=little -t "u$2" -j $((iseq * 32 + $1)) -N "$2" "$d/plant.plog" | tr -d ' \n'; }
+# Check the bytes are that record: seq matches, SENSOR_SYSTEM, flags = REC_EVENT_FLAGS(5) = 0x51.
+[ "$(rec 4 4)" = "$iseq" ] && [ "$(rec 2 1)" = 0 ] && [ "$(rec 3 1)" = 81 ] \
+    || fail "plant.plog record $iseq is not the WATER_INTENT (seq $(rec 4 4), sensor $(rec 2 1), flags $(rec 3 1))"
+intent_ns=$(rec 8 8)
+[ "$intent_ns" -lt "$on_ns" ] || fail "relay ON at $on_ns ns, not after the intent at $intent_ns ns"
+echo "1. full cycle: PASS ($(count WATER_INTENT) intent, DIAG OK, intent logged $(( (on_ns - intent_ns) / 1000 )) us before relay ON)"
 
 # ---------------------------------------------------------------- 2. clean restart
 kill -TERM "$hub_pid"
