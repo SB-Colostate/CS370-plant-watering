@@ -25,13 +25,14 @@ STORE_OBJS  = $(OBJ)/src/store/record.o $(OBJ)/src/store/store.o
 ENGINE_OBJS = $(OBJ)/src/analysis/engine.o $(OBJ)/src/analysis/history.o \
               $(OBJ)/src/analysis/verify.o $(OBJ)/src/analysis/filters.o
 PUMP_OBJS   = $(OBJ)/src/actuator/pump.o $(OBJ)/src/actuator/pump_sim.o
+PUMPD_OBJS  = $(OBJ)/src/pumpd/pumpmsg.o $(OBJ)/src/pumpd/client.o
 FILTER_OBJS = $(OBJ)/src/analysis/filters.o
 
 PROGS   = $(BIN)/plantctl $(BIN)/sampler $(BIN)/hub
 TESTS   = $(BIN)/test_smoke $(BIN)/test_record $(BIN)/test_store $(BIN)/test_parse \
           $(BIN)/test_engine $(BIN)/test_filters $(BIN)/test_blocks $(BIN)/test_watering \
           $(BIN)/test_pump $(BIN)/test_verify $(BIN)/test_recovery $(BIN)/test_pumpctl \
-          $(BIN)/test_pump_engine
+          $(BIN)/test_pump_engine $(BIN)/test_pumpmsg
 HELPERS = $(BIN)/mklog $(BIN)/mkevents $(BIN)/fakeuno
 SCRIPTS = tests/it_plantctl.sh tests/it_pipeline.sh tests/it_plantctl_events.sh tests/it_engine.sh
 
@@ -69,6 +70,7 @@ $(BIN)/test_verify: $(OBJ)/tests/test_verify.o $(ENGINE_OBJS)
 $(BIN)/test_recovery: $(OBJ)/tests/test_recovery.o $(ENGINE_OBJS)
 $(BIN)/test_pumpctl: $(OBJ)/tests/test_pumpctl.o $(PUMP_OBJS)
 $(BIN)/test_pump_engine: $(OBJ)/tests/test_pump_engine.o $(ENGINE_OBJS) $(PUMP_OBJS)
+$(BIN)/test_pumpmsg: $(OBJ)/tests/test_pumpmsg.o $(PUMPD_OBJS)
 
 test: all $(TESTS) $(HELPERS)
 	@for t in $(TESTS); do echo "== $(RUNNER) $$t"; $(RUNNER) $$t || exit 1; done
