@@ -133,8 +133,8 @@ Thresholds are tuned on episodes we **provoke on purpose**: dry pot, tube pulled
 | Component | Failure | Detection | Response | Log shows |
 |---|---|---|---|---|
 | Soil probe / Uno | USB unplugged, Uno reset | `read()` error/EOF or no frame for 5 s | sampler exits; supervisor restarts with backoff; hub marks soil STALE → **no watering** | `WARN soil STALE since …`, `INFO soil_sampler restart #n` |
-| Soil probe | Probe pulled from soil / reads 0 constantly | value stuck at floor for > X min after a watering | hub flags `FAULT_SENSOR_SOIL`; no watering | `FAULT probe_out_of_soil?` |
-| Soil probe | Flat-lined or shorted (disconnected, corroded, or wet electronics) | pinned at 1023, or no change across a watering that drew water from the tank. *Not* a reading of 0 alone: our module reads ≈ 0 when dry, so 0 is a valid value | `FAULT_SENSOR_SOIL`; pump OFF | `FAULT soil_flatline value=…` |
+| Soil probe | Probe pulled from soil (reads exactly 0) | any raw reading of exactly 0 (M3: the probe read 0 in air) | engine block `SOIL_RAIL` at once: **no watering**, and a watering in progress is stopped; clears after 5 good readings in a row, then the dry dwell, limits and lockouts apply as usual | `BLOCKS` with bit `0x08` |
+| Soil probe | Flat-lined or shorted (disconnected, corroded, or wet electronics) | pinned at 1023, or no change across a watering that drew water from the tank | `FAULT_SENSOR_SOIL`; pump OFF | `FAULT soil_flatline value=…` |
 | Serial frames | Garbled line | parse/format check fails | discard line, count it | `bad_frames=n` in heartbeat |
 | HC-SR04 | Unplugged / no echo | pulse timeout on all 5 pings | level STALE → watering blocked | `WARN level no_echo` |
 | HC-SR04 | Noisy reading | spread of 5 pings > threshold | discard sample | `level_rejects=n` |
@@ -147,6 +147,8 @@ Thresholds are tuned on episodes we **provoke on purpose**: dry pot, tube pulled
 | Storage | Torn write after power loss | CRC/magic mismatch on startup scan | truncate to last valid record | `INFO recovered seq=… dropped=…` |
 | Storage | Disk filling | free space check each hour | rotate/rollup old segments; refuse new raw data below 5 % free | `WARN disk_free=…%` |
 | Whole Pi | Power loss mid-watering | intent record without completion | lockout until a human acknowledges | `WARN unfinished watering found → LOCKOUT` |
+
+**An exact 0 from the soil probe is untrusted (M4).** In M3 the probe read exactly 0 in air, so a probe out of the soil can't be told from very dry soil. This is a conservative policy pending calibration in the real pot: if dry soil also reads 0, the system won't water it and shows the block instead. It does not prove that every disconnection is detected: a floating A0 (nothing connected, M2) drifted at 409–446, which looks like wet soil, so a loose signal wire would likely stop watering without being flagged (not measured).
 
 ---
 

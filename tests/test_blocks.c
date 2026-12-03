@@ -81,6 +81,8 @@ static void step(int32_t soil, int32_t dist)
         r = (struct record){.sensor_id = SENSOR_SOIL, .mono_ns = T, .value = soil};
         eng_on_sample(&E, &r, &O);
         safe();
+        if (soil == 0)
+            CHECK(eng_blocks(&E) & ENG_BLK_SOIL_RAIL); /* a 0 is never trusted, not even once */
     }
     if (dist != NONE) {
         r = (struct record){.sensor_id = SENSOR_LEVEL, .mono_ns = T};
@@ -244,6 +246,24 @@ static void test_soil_pinned_at_rail(void)
     CHECK(!blocked(ENG_BLK_SOIL_RAIL));
 }
 
+/* The probe reads exactly 0 in air (M3), so 0 may mean "out of the soil": blocked at the first
+ * one. Clearing still takes soil_rail_run good readings in a row. */
+static void test_soil_zero_blocks_at_once(void)
+{
+    healthy_start();
+    step(0, 100);
+    CHECK(blocked(ENG_BLK_SOIL_RAIL)); /* one reading, not soil_rail_run */
+    steps(4, 300, 100);
+    CHECK(blocked(ENG_BLK_SOIL_RAIL));
+    step(0, 100);                      /* a 0 in between starts the count again */
+    steps(4, 300, 100);
+    CHECK(blocked(ENG_BLK_SOIL_RAIL));
+    step(300, 100);
+    CHECK(!blocked(ENG_BLK_SOIL_RAIL));
+    step(1, 100);                      /* 1 is a reading, not the floor */
+    CHECK(!blocked(ENG_BLK_SOIL_RAIL));
+}
+
 /* ---------------------------------------------------------------- reservoir */
 
 static void test_one_or_two_low_readings_are_ignored(void)
@@ -326,7 +346,7 @@ static void test_random_faults_never_unblock_wrongly(void)
     for (int i = 0; i < 20000; i++) {
         x = x * 1103515245u + 12345u;
         unsigned r = (x >> 16) % 100;
-        int32_t soil = r < 5 ? NONE : r < 7 ? 1023 : r < 8 ? 1024 : 300;
+        int32_t soil = r < 5 ? NONE : r < 7 ? 1023 : r < 8 ? 1024 : r < 9 ? 0 : 300;
         unsigned q = (x >> 8) % 100;
         int32_t dist = q < 5 ? NONE : q < 9 ? NOECHO : q < 13 ? 195 : q < 15 ? 30 : 100;
         int burst = (x >> 24) % 50 == 0 ? 8 : 1; /* occasional multi-second outage/fault */
@@ -346,6 +366,7 @@ int main(void)
     RUN(test_no_echo_run_blocks_then_goes_stale);
     RUN(test_invalid_soil_readings_count_as_no_readings);
     RUN(test_soil_pinned_at_rail);
+    RUN(test_soil_zero_blocks_at_once);
     RUN(test_one_or_two_low_readings_are_ignored);
     RUN(test_empty_reservoir_detected_and_held);
     RUN(test_hysteresis_band_keeps_current_state);

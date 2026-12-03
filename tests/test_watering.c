@@ -475,6 +475,45 @@ static void test_restore_ignores_other_events(void)
     CHECK(E.restored == 0 && E.n_hist == 0);
 }
 
+/* ================================================================ probe out of the soil */
+
+/* Our probe reads exactly 0 in air (M3). A probe that was never in the soil never waters. */
+static void test_probe_out_from_the_start_never_waters(void)
+{
+    start();
+    steps(2 * 3600, 0, FULL);
+    CHECK(starts == 0);
+    CHECK(eng_blocks(&E) & ENG_BLK_SOIL_RAIL);
+    CHECK(eng_phase(&E) == ENG_IDLE);
+}
+
+/* Taking the probe out during the dry dwell cancels the dwell. Back in dry soil, the WHOLE dwell
+ * runs again from when the readings are trusted again: recovery authorizes nothing by itself. */
+static void test_probe_back_in_restarts_the_dwell(void)
+{
+    start();
+    steps(40, DRY, FULL);
+    CHECK(eng_phase(&E) == ENG_DRY_DWELL); /* ~35 s into the 60 s dwell */
+    steps(3, 0, FULL);
+    CHECK(eng_phase(&E) == ENG_IDLE && back_to_idle == 1);
+    int t = run_until_start(300, DRY, FULL);
+    /* 5 good readings to clear the block, then the full 60 s: not the ~25 s that were left. */
+    CHECK(t >= 64);
+    CHECK(starts == 1);
+}
+
+/* Out and back in after a watering: the rate limit still holds the next start back. */
+static void test_probe_back_in_keeps_the_rate_limit(void)
+{
+    start();
+    CHECK(run_until_start(200, DRY, FULL) > 0);
+    finish_watering();
+    steps(30, 0, FULL);
+    CHECK(run_until_start(3600 - 200, DRY, FULL) == -1); /* still inside the hour */
+    CHECK(run_until_start(600, DRY, FULL) > 0);
+    CHECK(starts == 2 && start_times[1] - start_times[0] >= HOUR);
+}
+
 static void test_restore_after_live_input_is_ignored(void)
 {
     start();
@@ -506,5 +545,8 @@ int main(void)
     RUN(test_earlier_boot_that_kept_running_ages_correctly);
     RUN(test_restore_ignores_other_events);
     RUN(test_restore_after_live_input_is_ignored);
+    RUN(test_probe_out_from_the_start_never_waters);
+    RUN(test_probe_back_in_restarts_the_dwell);
+    RUN(test_probe_back_in_keeps_the_rate_limit);
     return unit_done("test_watering");
 }

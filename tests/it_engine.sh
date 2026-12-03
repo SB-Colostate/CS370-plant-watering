@@ -5,7 +5,8 @@
 #  1. a full watering cycle ends with DIAG OK, and the intent was saved before the relay went on;
 #  2. a clean hub restart replays the history and does NOT water a second time;
 #  3. kill -9 mid-dose: the relay file is still ON after the crash; the restarted hub switches it
-#     OFF before anything else, and locks out with UNFINISHED_WATERING.
+#     OFF before anything else, and locks out with UNFINISHED_WATERING;
+#  4. one soil reading of exactly 0 is logged as SOIL_RAIL at once, and cleared by 5 good ones.
 set -eu
 BIN=${BIN:?BIN not set}
 RUNNER=${RUNNER:-}
@@ -106,4 +107,38 @@ sleep 8
 echo "3. crash mid-dose: PASS (relay ON after kill -9, OFF first on restart by pid $hub_pid, LOCKOUT UNFINISHED_WATERING)"
 
 "$BIN/plantctl" -d "$d" status | sed -n '1,4p'
+
+# ---------------------------------------------------------------- 4. soil reads exactly 0
+# In M3 the probe read exactly 0 in air, so 0 may mean "out of the soil". The engine rules are in
+# test_blocks.c and test_verify.c; this checks that a 0 coming through the REAL sampler and hub
+# ends up in the log as SOIL_RAIL (0x08) at once, and that it clears after 5 good readings.
+exec 3>&-
+d="$root/zero"; mkdir -p "$d"; : > "$d/hub.err"
+start_hub
+mkfifo "$d/uno"
+exec 3<>"$d/uno"
+$RUNNER "$BIN/sampler" -D "$d/uno" -d "$d" 2>"$d/sampler.err" 3>&- &
+pids="$pids $!"
+send()   { printf 'SOIL,%s,DIST,10.0\r\n' "$1" >&3; sleep 0.2; }  # paced like an Uno, not a burst
+soil_n() { log | awk '$5 == "soil"' | wc -l; }
+printf 'X\r\n' >&3                      # the sampler drops the first line after opening
+for v in 300 300 300 0 300 300 300 300 300; do send $v; done
+wait_until 10 '[ "$(soil_n)" -eq 9 ]' || fail "the 9 soil readings were not logged"
+# Each BLOCKS record after the 0, with how many good soil readings had come in since it.
+seen=$(log | awk '$5 == "soil" { if ($6 == 0) { z = 1; g = 0 } else if (z) g++; next }
+                  z && $6 == "BLOCKS" { print g, $7 }')
+echo "$seen" | {
+    set_at_once=0; cleared_at_5=0
+    while read -r g b; do
+        if [ "$g" -lt 5 ]; then
+            [ $(( b & 0x08 )) -ne 0 ] || exit 1      # cleared too early
+            [ "$g" -ne 0 ] || set_at_once=1
+        elif [ "$g" -eq 5 ] && [ $(( b & 0x08 )) -eq 0 ]; then
+            cleared_at_5=1
+        fi
+    done
+    [ $set_at_once = 1 ] && [ $cleared_at_5 = 1 ]
+} || { echo "$seen"; fail "want SOIL_RAIL (0x08) logged right after the 0 and cleared by the 5th good reading"; }
+after0=$(echo "$seen" | awk '$1 == 0 { print $2; exit }')
+echo "4. soil reads 0: PASS (BLOCKS $after0 logged right after the 0; cleared by the 5th good reading)"
 echo "it_engine: PASS"

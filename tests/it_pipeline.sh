@@ -29,7 +29,7 @@ printf 'IST,7.0\r\n'                 >&3   # cut first line after a reset: disca
 printf 'SOIL,412,DIST,23.4\r\n'      >&3
 printf 'SOIL,1023,DIST,-1.0\r\n'     >&3
 printf 'BAD,LINE\r\n'                >&3   # counted as a bad frame, not stored
-printf 'SOIL,0,DIST,5.0\n'           >&3
+printf 'SOIL,1,DIST,5.0\n'           >&3   # not 0: the engine logs a 0 as SOIL_RAIL (it_engine.sh 4)
 sleep 2
 exec 3>&-                                  # writer gone: sampler sees EOF and must exit 3
 
@@ -56,7 +56,7 @@ want=" 0 system START
  3 level 23.4 cm
  4 soil 1023 raw
  5 level NO_ECHO
- 6 soil 0 raw
+ 6 soil 1 raw
  7 level 5.0 cm"
 [ "$(echo "$rows" | sed 's/^ *//; s/^/ /')" = "$want" ] || { echo "got:"; echo "$rows"; fail "records differ"; }
 

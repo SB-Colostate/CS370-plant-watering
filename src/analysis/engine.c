@@ -44,8 +44,8 @@ void eng_params_default(struct eng_params *p)
 
 const char *eng_params_check(const struct eng_params *p)
 {
-    if (p->soil_dry_enter < 0)
-        return "soil_dry_enter < 0";
+    if (p->soil_dry_enter <= 0)
+        return "soil_dry_enter must be > 0 (a raw 0 is never trusted)";
     if (p->soil_dry_exit <= p->soil_dry_enter)
         return "soil_dry_exit must be > soil_dry_enter (hysteresis)";
     if (p->soil_rail_high <= p->soil_dry_exit || p->soil_rail_high > 1023)
@@ -246,19 +246,25 @@ int eng_init(struct eng *e, const struct eng_params *p, uint64_t now_ns)
 
 /* ---------------------------------------------------------------- sensor blocks */
 
-/* Soil pinned at the top rail (shorted or wet electronics) is a probe fault. It takes
- * soil_rail_run readings in a row to set and the same number of normal readings to clear,
- * so one odd reading neither raises nor hides it. */
+/* Soil readings at a rail can't be trusted.
+ *  - Bottom rail, 0: in M3 the probe read exactly 0 in air, so a probe pulled out of the soil
+ *    can't be told from very dry soil (unplugged or unpowered: not measured yet). ONE 0 sets
+ *    SOIL_RAIL at once: no watering, and (a safety block) a watering in progress is stopped
+ *    now, not a few readings later.
+ *  - Top rail, >= soil_rail_high (shorted or wet electronics): soil_rail_run readings in a row.
+ * Clearing takes soil_rail_run good readings in a row, so one odd reading can't hide a fault.
+ * Clearing authorizes nothing: dryness, the dwell, the limits and any lockout start from there. */
 static void soil_rail_update(struct eng *e, int32_t raw)
 {
-    if (raw >= e->p.soil_rail_high) {
+    bool at_floor = raw == 0;
+    if (at_floor || raw >= e->p.soil_rail_high) {
         e->soil_rail_run++;
         e->soil_ok_run = 0;
     } else {
         e->soil_ok_run++;
         e->soil_rail_run = 0;
     }
-    if (e->soil_rail_run >= e->p.soil_rail_run)
+    if (at_floor || e->soil_rail_run >= e->p.soil_rail_run)
         e->soil_rail = true;
     else if (e->soil_ok_run >= e->p.soil_rail_run)
         e->soil_rail = false;
