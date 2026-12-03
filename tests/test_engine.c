@@ -107,6 +107,7 @@ static void test_bad_params_rejected(void)
     } while (0)
 
     BAD("soil_dry_enter", p.soil_dry_enter = -1);
+    BAD("soil_dry_enter", p.soil_dry_enter = 0); /* "dry" would need readings of 0: never trusted */
     BAD("soil_dry_exit", p.soil_dry_exit = p.soil_dry_enter);          /* no hysteresis */
     BAD("soil_rail_high", p.soil_rail_high = p.soil_dry_exit);
     BAD("soil_rail_high", p.soil_rail_high = 1024);

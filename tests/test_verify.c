@@ -26,6 +26,8 @@ static uint64_t pump_on_since;
 static uint32_t pump_dose_ms;
 static uint32_t short_dose_ms; /* if set: says "dose done" after only this long */
 static int diag_events, lockout_events;
+static int starts_seen;   /* START requests acted on */
+static uint64_t stop_T;   /* when the engine's STOP switched the pump off (0: never) */
 static int32_t diag_value;
 static bool diag_durable;
 
@@ -57,6 +59,7 @@ static void apply(const struct eng_out *o)
     struct eng_out r;
     if (o->request == ENG_REQ_START) {
         pump_on = true; /* fast pump control: on and confirmed at once */
+        starts_seen++;
         pump_on_since = T;
         pump_dose_ms = short_dose_ms ? short_dose_ms : o->dose_ms;
         eng_on_watering_started(&E, T, &r);
@@ -64,6 +67,7 @@ static void apply(const struct eng_out *o)
         apply(&r);
     } else if (o->request == ENG_REQ_STOP && pump_on) {
         pump_on = false;
+        stop_T = T;
         eng_on_watering_stopped(&E, T, (uint32_t)((T - pump_on_since) / 1000000u), ENG_STOP_REQUESTED, &r);
         safe(&r);
         apply(&r);
@@ -147,6 +151,8 @@ static enum eng_diag run(shape_fn shape)
     pump_on = false;
     short_dose_ms = 0;
     diag_events = lockout_events = 0;
+    starts_seen = 0;
+    stop_T = 0;
     int t = -1;
     for (int i = 0; i < 1000 && diag_events == 0; i++) {
         if (t < 0 && eng_phase(&E) == ENG_WATERING)
@@ -207,7 +213,7 @@ static void test_level_not_tracking(void)
 static void unclear_level(int t, int32_t *s, int32_t *d) { *s = soil_to(t, 150); *d = dist_drop(t, 7); }
 static void unclear_soil(int t, int32_t *s, int32_t *d) { *s = soil_to(t, DRY + 20); *d = dist_drop(t, 20); }
 static void level_rose(int t, int32_t *s, int32_t *d) { *s = soil_to(t, 150); *d = dist_drop(t, -20); }
-static void soil_drier(int t, int32_t *s, int32_t *d) { *s = soil_to(t, 0); *d = dist_drop(t, 20); }
+static void soil_drier(int t, int32_t *s, int32_t *d) { *s = soil_to(t, 5); *d = dist_drop(t, 20); }
 
 static void check_inconclusive(shape_fn f)
 {
@@ -222,8 +228,8 @@ static void test_small_level_drop_is_unclear(void) { check_inconclusive(unclear_
 static void test_small_soil_rise_is_unclear(void) { check_inconclusive(unclear_soil); }
 static void test_level_rose_is_unclear(void) { check_inconclusive(level_rose); }
 /* The soil "after" is the wettest smoothed value since the request, so a fall can only show as
- * "no rise". With the tank dropping, soil falling to 0 is what a pulled-out probe looks like:
- * a lockout, which is the safe answer. */
+ * "no rise". With the tank dropping, that is a lockout, which is the safe answer. (A fall all the
+ * way to 0 is a pulled-out probe and stops the pump at once: test_probe_pulled_during_watering.) */
 static void test_soil_got_drier_while_tank_dropped(void)
 {
     CHECK(run(soil_drier) == ENG_DIAG_LEAK_OR_PROBE_OUT);
@@ -279,6 +285,65 @@ static void test_short_dose_reported_as_done(void)
     CHECK(eng_last_diag(&E) == ENG_DIAG_INCONCLUSIVE && eng_phase(&E) == ENG_IDLE);
 }
 
+/* ================================================================ probe out of the soil */
+
+/* REGRESSION: the probe is pulled out DURING the dose, after the soil had started to rise.
+ * Before, the pump ran the full dose and the rise seen before the removal was reported as
+ * DIAG OK; an hour later it watered again. Now the first 0 stops the pump in the same call,
+ * and the watering can't count as a success. */
+static uint64_t first_zero_T;
+static void probe_pulled_mid_dose(int t, int32_t *s, int32_t *d)
+{
+    ok_shape(t, s, d);
+    if (t == 12)
+        first_zero_T = T + SEC; /* feed() is about to advance T by one second */
+    if (t >= 12)
+        *s = 0;
+}
+
+static void test_probe_pulled_during_watering(void)
+{
+    CHECK(run(probe_pulled_mid_dose) == ENG_DIAG_INCONCLUSIVE); /* not OK */
+    CHECK(starts_seen == 1);
+    CHECK(stop_T != 0 && stop_T == first_zero_T); /* STOP at the very first 0 */
+    CHECK(E.stop_why == ENG_STOP_REQUESTED && E.ran_ms < 20000);
+    CHECK(eng_phase(&E) != ENG_LOCKOUT && lockout_events == 0);
+    /* Still out of the soil for two hours: no new watering, though the rate limit has expired. */
+    for (int i = 0; i < 7200; i++) {
+        feed(0, FULL + 20);
+        CHECK(!pump_on);
+    }
+    CHECK(starts_seen == 1);
+    CHECK(eng_blocks(&E) & ENG_BLK_SOIL_RAIL);
+}
+
+/* A single 0 during verification makes the data untrusted: INCONCLUSIVE, never OK. This is the
+ * cost of stopping on the first 0; whether real soil ever gives a stray 0 is not measured yet. */
+static void one_zero_while_verifying(int t, int32_t *s, int32_t *d)
+{
+    ok_shape(t, s, d);
+    if (t == 70)
+        *s = 0;
+}
+static void test_single_zero_while_verifying_is_inconclusive(void)
+{
+    check_inconclusive(one_zero_while_verifying);
+    CHECK(E.stop_why == ENG_STOP_DOSE_DONE); /* the dose itself was complete */
+}
+
+/* A lockout stays a lockout when the probe is pulled out and put back. */
+static void test_probe_out_and_back_keeps_lockout(void)
+{
+    CHECK(run(leak_shape) == ENG_DIAG_LEAK_OR_PROBE_OUT);
+    CHECK(locked(ENG_LOCK_LEAK_OR_PROBE_OUT));
+    for (int i = 0; i < 30; i++)
+        feed(0, FULL + 20);
+    for (int i = 0; i < 7200; i++)
+        feed(DRY, FULL + 20);
+    CHECK(locked(ENG_LOCK_LEAK_OR_PROBE_OUT));
+    CHECK(starts_seen == 1 && !pump_on);
+}
+
 /* ================================================================ noise */
 
 /* Small level jitter on every reading, one stray echo like M3's 212.6 cm, and single and
@@ -293,7 +358,7 @@ static void noisy(int t, int32_t *s, int32_t *d)
     if (t == 60 || t == 80 || t == 81)
         *s = 1023;
     if (t == 70)
-        *s = 0;
+        *s = 1; /* low spike (a 0 is not noise: it is never trusted, see below) */
 }
 static void noisy_ok(int t, int32_t *s, int32_t *d) { ok_shape(t, s, d); noisy(t, s, d); }
 static void noisy_noflow(int t, int32_t *s, int32_t *d) { noflow_shape(t, s, d); noisy(t, s, d); }
@@ -353,6 +418,9 @@ int main(void)
     RUN(test_interrupted_by_sensor_loss);
     RUN(test_interrupted_by_low_reservoir);
     RUN(test_short_dose_reported_as_done);
+    RUN(test_probe_pulled_during_watering);
+    RUN(test_single_zero_while_verifying_is_inconclusive);
+    RUN(test_probe_out_and_back_keeps_lockout);
     RUN(test_noise_does_not_fake_success);
     RUN(test_noise_does_not_hide_success);
     RUN(test_classify_boundaries);

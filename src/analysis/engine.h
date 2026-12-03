@@ -37,8 +37,10 @@
 /* ---------------------------------------------------------------- parameters */
 
 struct eng_params {
-    /* Soil probe, raw ADC counts 0..1023. Our module reads ~0 when dry and RISES when wet. */
-    int32_t soil_dry_enter; /* smoothed soil <= this: the soil counts as dry */
+    /* Soil probe, raw ADC counts 0..1023. Our module reads ~0 when dry and RISES when wet.
+     * A raw 0 is never trusted: in M3 the probe read exactly 0 in air, so a probe out of the
+     * soil can't be told from very dry soil (see SOIL_RAIL). */
+    int32_t soil_dry_enter; /* smoothed soil <= this: the soil counts as dry (> 0) */
     int32_t soil_dry_exit;  /* smoothed soil >= this: no longer dry (> dry_enter, for hysteresis) */
     int32_t soil_rail_high; /* reading pinned at or above this: probe fault */
     uint32_t dry_dwell_ms;  /* soil must stay dry this long before watering is requested */
@@ -52,8 +54,8 @@ struct eng_params {
     int32_t level_hyst_mm;       /* once low, water must reach reserve + this to count as OK */
     uint32_t level_confirm;      /* consecutive filtered readings needed to change OK <-> LOW */
     uint32_t no_echo_run;        /* this many no-echo readings in a row: LEVEL_NO_ECHO */
-    uint32_t soil_rail_run;      /* this many readings at the rail in a row: SOIL_RAIL (and
-                                  * this many below it to clear) */
+    uint32_t soil_rail_run;      /* this many readings at the top rail in a row: SOIL_RAIL (a 0
+                                  * sets it at once); this many good ones in a row to clear */
 
     /* Watering limits. pump_cap_ms is enforced by the pump-control layer and the supervisor;
      * the engine only guarantees it never asks for a dose that long. */
@@ -107,7 +109,7 @@ enum {
     ENG_BLK_SOIL_STALE = 1u << 0,    /* no recent soil sample */
     ENG_BLK_LEVEL_STALE = 1u << 1,   /* no recent level sample */
     ENG_BLK_LEVEL_NO_ECHO = 1u << 2, /* the ultrasonic keeps getting no echo */
-    ENG_BLK_SOIL_RAIL = 1u << 3,     /* soil pinned at the top rail: probe fault */
+    ENG_BLK_SOIL_RAIL = 1u << 3,     /* soil reads 0 (untrusted) or is pinned at the top rail */
     ENG_BLK_RESERVOIR_LOW = 1u << 4, /* reservoir not confirmed OK: low, or not known yet */
     ENG_BLK_WARMUP = 1u << 5,        /* not enough fresh data since start */
     ENG_BLK_RATE_LIMIT = 1u << 6,    /* last watering started < min_interval_ms ago */
@@ -246,8 +248,8 @@ struct eng {
     bool params_ok;
 
     struct soil_filter soil;
-    uint32_t soil_rail_run; /* raw readings in a row at or above soil_rail_high */
-    uint32_t soil_ok_run;   /* raw readings in a row below it */
+    uint32_t soil_rail_run; /* raw readings in a row at a rail (0, or >= soil_rail_high) */
+    uint32_t soil_ok_run;   /* raw readings in a row between the rails */
     bool soil_rail;
 
     struct level_filter level;
