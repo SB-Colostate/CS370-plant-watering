@@ -1,63 +1,109 @@
 # Fault Aware Self Watering Plant System
 
-CS370 Operating Systems Term Project
+CS370 Operating Systems term project · Samuel Berman, Jim Guadagnoli
 
-## Overview
+A Raspberry Pi waters a potted plant only when the soil is dry, and checks every watering with
+two sensors: did the soil get wetter, and did the water level in the tank go down? If the answer
+doesn't make sense (the pump ran but the tank didn't drop, or the tank dropped but the soil stayed
+dry), it stops and locks out until a person looks at it. Details: `DESIGN.md` (§11 lists what
+changed since M2), `PROBLEM.md`, `docs/engine-hub-integration.md`, `docs/pumpd.md`.
 
-This project is a fault aware self watering plant system built around a Raspberry Pi 5. The system is designed to monitor a plant and its water supply, make controlled watering decisions, and continue operating while the user is away.
+> **Status (Dec 2026).** The pump is **simulated**: pump control drives a file (`pump.sim`) instead
+> of a relay. The supervisor is not built yet. Every `CFG_ENG_*` threshold in
+> `src/common/config.h` marked `UNMEASURED` is a placeholder until calibrated on the real pot.
+> The steps below were run on x86_64 Linux (Kali WSL2, gcc 14). **Not yet verified on a clean Pi.**
 
-The system uses a capacitive soil moisture sensor to monitor the condition of the soil and a HALJIA mini float switch to monitor whether water is available in the reservoir. These sensors cooperate when making watering decisions. Dry soil can create a request for water, but the system must also determine that water is available before allowing the pump to operate.
+### What works now, and what is still waiting
 
-After a watering event, later soil moisture readings can be compared with the condition before watering to determine whether the plant responded as expected. This provides feedback about the watering process rather than assuming that activating the pump means the plant successfully received water.
+| Works now (tested on x86_64 with the simulated pump; `make test` passes) | Waiting on integration (Jim's areas, or both of us) |
+|---|---|
+| Uno → `sampler` → `hub` → `plant.plog` pipeline. This part also ran on the Pi at M3 (Oct 29). | **Supervisor**: restarts, heartbeat log, the independent backstop for the pump cap. Not built. |
+| Store: CRC records, torn-tail recovery, batched and durable syncs | **GPIO relay backend** for pump control. Only the simulated relay (`pump.sim`) exists. |
+| Watering engine: blocks, dry dwell, verification with both sensors, lockouts, restart replay | **Hub → `pumpd`**: `pumpd` works as its own process in tests, but the hub still runs pump control in-process. |
+| Pump control: 10-minute cap and hub-silence cutoff, in-process and in `pumpd` | The 48 h soak, power-pull trials and everything else on the Pi (both of us) |
+| `plantctl status` / `tail`; `ack` in open PRs #9 and #10 | Calibrating every `UNMEASURED` threshold on the real pot and tank (both of us) |
 
-## Hardware
+The engine, `pumpd` and `plantctl` have **not** run on the Pi yet.
 
-The project uses the following hardware:
+## Hardware as built
 
-* Raspberry Pi 5
-* ELEGOO UNO Super Starter Kit
-* Capacitive soil moisture sensor
-* HALJIA mini float switch
-* Water reservoir
-* Water pump
-* Tubing
-* Relay and control hardware
-* Breadboard and jumper wires
-* Resistors and diodes
-* TIP120 transistors
-* Two solenoid valves
-* ADC for the soil moisture sensor (ADS1115 or MCP3008), still to be ordered
+| Part | What it does | Connection |
+|---|---|---|
+| Raspberry Pi 3 | runs everything below | Raspberry Pi OS (64-bit) |
+| Arduino Uno R3 (ELEGOO kit) | USB ADC for both sensors; no decisions | USB to the Pi (`/dev/serial/by-id/...`, 9600 baud) |
+| Resistive soil probe (kit) | soil moisture, raw 0–1023 | S → A0, V → D7 (powered only while reading), G → GND |
+| HC-SR04 ultrasonic | distance to the water surface | VCC → 5V, GND, Trig → D9, Echo → D10 (on the Uno, 5 V: no divider) |
+| Pump + relay | **on order; simulated** | — |
 
-The Raspberry Pi 5 is the primary computing platform for the project. The ELEGOO UNO Super Starter Kit provides additional electronic components for development, prototyping, and testing. The Arduino Uno is not intended to replace the Raspberry Pi as the primary project platform.
+The Uno sends one line per second: `SOIL,<0-1023>,DIST,<cm>`.
 
-## System Design
+## From a clean Pi
 
-The Raspberry Pi will collect information from both sensors and use that information to determine the current state of the watering system.
+1. Packages (compiler, make, `flock` for the tests):
+   ```sh
+   sudo apt update
+   sudo apt install build-essential git util-linux
+   ```
+2. Flash the Uno with `arduino/soil_uno/soil_uno.ino` (Arduino IDE, or `arduino-cli`), and wire it
+   as in the table.
+3. Get the code and build:
+   ```sh
+   git clone https://github.com/SB-Colostate/CS370-plant-watering.git
+   cd CS370-plant-watering
+   make            # build/bin/hub, sampler, plantctl, pumpd
+   make test       # unit tests and integration scripts (all simulated, no hardware needed)
+   ```
+   `make asan` runs the same tests under UBSan and valgrind (`sudo apt install valgrind`). GCC's
+   ASan doesn't run on the stock Pi kernel; see the Makefile.
+4. Find your Uno's serial device. `CFG_SERIAL_DEV` in `src/common/config.h` is **our** Uno's id; on
+   another board pass `-D` instead:
+   ```sh
+   ls /dev/serial/by-id/
+   ```
+5. Check the sensors without the hub (prints readings, sends nothing):
+   ```sh
+   build/bin/sampler -p -D /dev/serial/by-id/<your-uno>
+   ```
 
-The soil moisture sensor determines whether watering should be considered. The reservoir float switch determines whether water is available. The pump will only be allowed to operate when the system determines that watering is appropriate and the reservoir contains enough water.
+## Running it
 
-The software will maintain system state so that watering decisions are not based on a single instantaneous sensor reading. The system will also record important sensor observations, watering events, faults, and recovery events.
+Data goes to `~/plant-data` by default (`-d DIR` to change). Run everything as the **same user**:
+the hub's socket is owner-only.
 
-## Operating Systems Mechanisms
+```sh
+build/bin/hub &                                   # log, watering engine, simulated pump
+build/bin/sampler -D /dev/serial/by-id/<your-uno> &
+build/bin/plantctl status                         # sensors, engine phase, blocks, lockout, last watering
+build/bin/plantctl tail 30                        # last 30 log records
+```
 
-The first planned operating systems mechanism is Mechanism E, a multi process architecture using IPC and supervision. Sensor acquisition, system control, and supervision can be separated into processes that communicate with each other. This allows the system to detect and respond to a component failure instead of allowing one failed component to silently stop the entire device.
+`hub -t` uses short engine timings (seconds instead of minutes): **tests only**.
 
-The second planned operating systems mechanism is Mechanism D, custom storage. The system will maintain persistent records of sensor observations, watering decisions, faults, and recovery events. The storage design will allow the behavior of the unattended system to be examined and evaluated.
+If the engine locks out (`plantctl status` shows `lockout: <REASON>`), fix the cause, then:
+```sh
+build/bin/plantctl ack <REASON>
+```
+It waits for the hub to save the acknowledgement and exits 0, or says why not (no lockout, a
+different lockout, hub not running, no confirmation). `plantctl ack` is in PR #10, not merged yet.
 
-The exact process structure, IPC method, storage format, and recovery behavior will be finalized as the system is designed and tested.
+Stop with `kill %1` (SIGTERM): the hub switches the pump OFF before exiting. If the hub is killed
+hard, the next hub switches the pump OFF first, before anything else.
 
-## Safety and Failure Handling
+## Layout
 
-The normal safe state of the watering hardware is off. Missing, invalid, or unreliable sensor information should not cause the system to begin watering.
+| Path | What |
+|---|---|
+| `src/store/` | append-only log `plant.plog`: 32-byte records with CRC, crash recovery (mechanism D) |
+| `src/sampler/` | reads the Uno, sends datagrams to the hub |
+| `src/hub/` | receives samples, writes the log, runs the engine (`water.c`) |
+| `src/analysis/` | watering engine: filters, blocks, dry detection, verification, lockouts, restart replay |
+| `src/actuator/` | pump control: 10-minute hard cap, hub-silence cutoff, simulated relay |
+| `src/pumpd/` | pump control as its own process (not yet used by the hub; see `docs/pumpd.md`) |
+| `src/plantctl/` | read-only status and log viewer; `ack` (PR #10) |
+| `tests/` | unit tests (`test_*.c`) and integration scripts (`it_*.sh`) |
+| `arduino/`, `tools/` | Uno firmware; M2 bring-up script (Python, not part of the product) |
 
-If the soil requires water but the reservoir float switch indicates that water is not available, the system will not activate the pump and will record the condition as a fault.
+## Not built yet
 
-The system will also compare soil moisture readings before and after watering. If the expected change does not occur, the event can be recorded for further diagnosis rather than repeatedly activating the watering hardware without feedback.
-
-## Development
-
-The systems portion of the project will be developed in C using the requirements specified by the course.
-
-Sensor thresholds, watering durations, timing values, and calibration values will be determined using measurements from the actual hardware rather than assumed in advance.
-
-Testing will include normal operation as well as failure conditions so that the system behavior can be measured and evaluated before unattended operation.
+Supervisor (restarts, heartbeat log), the GPIO relay backend, the 48-hour soak, power-pull trials.
+No commands are listed for them on purpose.
