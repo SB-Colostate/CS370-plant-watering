@@ -137,6 +137,7 @@ static enum eng_event_kind eng_kind_of(const struct record *r)
     case REC_EV_ACK: return ENG_EV_ACK;
     case REC_EV_PHASE: return ENG_EV_PHASE;
     case REC_EV_BLOCKS: return ENG_EV_BLOCKS;
+    case REC_EV_ACK_SAVED: return ENG_EV_ACK_SAVED;
     default: return ENG_EV_NONE;
     }
 }
@@ -162,7 +163,8 @@ static void print_at(const struct record *r)
 /* The watering engine's state, from the log only.
  *  - Lockout: the hub's own restart replay (eng_restore_event over every record, oldest first, then
  *    eng_restore_done), so plantctl reports exactly the lockout a hub would resume: LOCKOUT records,
- *    fault DIAGs, too many INCONCLUSIVE, an intent with no result, and ACKs clearing them.
+ *    fault DIAGs, too many INCONCLUSIVE, an intent with no result, and ACK + ACK_SAVED pairs
+ *    clearing them (an ACK alone does not).
  *  - Phase and blocks: the latest PHASE / BLOCKS record since the last START. They are not durable
  *    and are logged only on change, so older ones (an earlier hub run) are not shown.
  *  - Last diagnosis and last watering: the latest DIAG and WATER_INTENT, with the DIAG or LOCKOUT
@@ -206,8 +208,9 @@ static int engine_status(const struct store_reader *rd, int hub_running)
             if (have_intent && !have_result)
                 result = r, have_result = 1;
             break;
-        case REC_EV_ACK: have_lock = 0; break;
         }
+        if (!e.r_locked)
+            have_lock = 0; /* cleared by the replay itself (an ACK + ACK_SAVED pair) */
     }
     struct eng_out out;
     eng_restore_done(&e, &out);

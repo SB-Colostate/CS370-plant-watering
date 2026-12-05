@@ -31,11 +31,12 @@ static int parse_ev(const char *arg, struct ev *out)
 
 int main(int argc, char **argv)
 {
-    /* kind, value: intent 20 s, DIAG OK (1), LOCKOUT UNFINISHED_WATERING (5), ACK of PUMP_NO_FLOW (1),
-     * PHASE WATERING (3), BLOCKS 0x41 (SOIL_STALE | RATE_LIMIT) */
+    /* kind, value: intent 20 s, DIAG OK (1), LOCKOUT UNFINISHED_WATERING (5), ACK and ACK_SAVED of
+     * UNFINISHED_WATERING (5), PHASE WATERING (3), BLOCKS 0x41 (SOIL_STALE | RATE_LIMIT) */
     static const struct ev fixture[] = {
         {REC_EV_WATER_INTENT, 20000}, {REC_EV_DIAG, 1}, {REC_EV_LOCKOUT, 5},
-        {REC_EV_ACK, 1},              {REC_EV_PHASE, 3}, {REC_EV_BLOCKS, 0x41},
+        {REC_EV_ACK, 5},              {REC_EV_ACK_SAVED, 5}, {REC_EV_PHASE, 3},
+        {REC_EV_BLOCKS, 0x41},
     };
     enum { MAX_EV = 64 };
     struct ev evs[MAX_EV];
