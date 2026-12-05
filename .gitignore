@@ -1,2 +1,6 @@
 build/
 build-asan/
+
+# Raw Claude transcripts: submitted privately on Canvas, never pushed (public repo; they contain
+# personal account details). Each partner keeps theirs here locally if they want it out of git.
+cs370_plant_feeder/transcripts/sam/
