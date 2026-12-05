@@ -109,14 +109,75 @@ static uint64_t mono_now(void)
     return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
 }
 
-/* Age from CLOCK_MONOTONIC; only meaningful if the record is from this boot. */
-static void fmt_age(const struct record *r, char *out, size_t n)
+/* A sample the watering engine would count as a reading (engine.c take_sample): soil with no
+ * flags and 0..1023; a level echo with no flags and value >= 0. NO_ECHO is a sample but not a
+ * reading, so it never makes the level look fresh. Keep in step with take_sample. */
+static int is_reading(const struct record *r)
 {
-    uint64_t now = mono_now();
-    if (r->mono_ns > now)
-        snprintf(out, n, "age ? (earlier boot)");
+    if (r->flags & REC_F_EVENT)
+        return 0;
+    if (r->sensor_id == SENSOR_SOIL)
+        return r->flags == 0 && r->value >= 0 && r->value <= 1023;
+    if (r->sensor_id == SENSOR_LEVEL)
+        return r->flags == 0 && r->value >= 0;
+    return 0;
+}
+
+/* How far a record's own two clocks may disagree with now's before we stop trusting its age.
+ * wall_s has 1 s resolution and is stamped by the hub when the datagram arrives. */
+#define SAME_BOOT_TOLERANCE_NS (5ull * 1000000000ull)
+
+/* Age of record r in ns, or -1 if it can't be trusted. r->mono_ns is CLOCK_MONOTONIC, which starts
+ * over at every boot, so an old reading from an earlier boot can have a small mono_ns and look
+ * recent. A record is from this boot only if mono_ns is not in the future AND its wall-minus-mono
+ * offset matches now's (the offset is the boot time, constant within a boot). A reboot, or a
+ * wall-clock step since the record (NTP sync, date change), breaks that, and the age is unknown:
+ * never shown as current. */
+static int64_t reading_age_ns(const struct record *r, uint64_t now_mono, int64_t now_wall_ns)
+{
+    if (r->mono_ns > now_mono)
+        return -1;
+    int64_t rec_off = r->wall_s * 1000000000ll - (int64_t)r->mono_ns;
+    int64_t now_off = now_wall_ns - (int64_t)now_mono;
+    int64_t d = rec_off - now_off;
+    if (d < 0)
+        d = -d;
+    if ((uint64_t)d > SAME_BOOT_TOLERANCE_NS)
+        return -1;
+    return (int64_t)(now_mono - r->mono_ns);
+}
+
+/* One sensor line: the latest sample of that sensor (as before), then whether the engine would
+ * treat the sensor as fresh: a reading within the engine's own stale_ms (eng_params_default). */
+static void print_sensor(const char *label, int have_last, const struct record *last, int have_reading,
+                         const struct record *reading, uint32_t stale_ms)
+{
+    char val[48], rval[48];
+    if (!have_last) {
+        printf("%-11s no samples\n", label);
+        return;
+    }
+    fmt_value(last, val, sizeof val);
+    printf("%-11s %-14s seq %-8u ", label, val, last->seq);
+    if (!have_reading) {
+        printf("NO VALID READING in the log\n");
+        return;
+    }
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    int64_t now_wall_ns = (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec;
+    int64_t age = reading_age_ns(reading, mono_now(), now_wall_ns);
+    int same = reading->seq == last->seq;
+    fmt_value(reading, rval, sizeof rval);
+    if (age < 0)
+        printf("STALE: age unknown (last reading is from an earlier boot or before a clock change)");
+    else if ((uint64_t)age > (uint64_t)stale_ms * 1000000u)
+        printf("STALE: no reading for %.1f s (engine limit %.1f s)", (double)age / 1e9, stale_ms / 1e3);
     else
-        snprintf(out, n, "age %.1f s", (double)(now - r->mono_ns) / 1e9);
+        printf("fresh (reading %.1f s old)", (double)age / 1e9);
+    if (!same)
+        printf("; last reading %s (seq %u)", rval, reading->seq);
+    printf("\n");
 }
 
 static int cmd_tail(const struct store_reader *rd, long n)
@@ -520,7 +581,9 @@ static int cmd_status(const struct store_reader *rd, const char *dir)
 
     /* Walk backwards until we've seen the latest of each kind. */
     struct record last_soil = {0}, last_level = {0}, last_start = {0}, last_recov = {0}, last_gap = {0};
+    struct record read_soil = {0}, read_level = {0}; /* latest READING of each (see is_reading) */
     int have_soil = 0, have_level = 0, have_start = 0, have_recov = 0, have_gap = 0;
+    int have_rsoil = 0, have_rlevel = 0;
     for (uint32_t i = rd->count; i-- > 0;) {
         struct record r;
         int rc = store_reader_get(rd, i, &r);
@@ -533,30 +596,26 @@ static int cmd_status(const struct store_reader *rd, const char *dir)
             if (k == REC_EV_START && !have_start) last_start = r, have_start = 1;
             if (k == REC_EV_RECOVERED && !have_recov) last_recov = r, have_recov = 1;
             if (k == REC_EV_GAP && !have_gap) last_gap = r, have_gap = 1;
-        } else if (r.sensor_id == SENSOR_SOIL && !have_soil) {
-            last_soil = r, have_soil = 1;
-        } else if (r.sensor_id == SENSOR_LEVEL && !have_level) {
-            last_level = r, have_level = 1;
+        } else if (r.sensor_id == SENSOR_SOIL) {
+            if (!have_soil)
+                last_soil = r, have_soil = 1;
+            if (!have_rsoil && is_reading(&r))
+                read_soil = r, have_rsoil = 1;
+        } else if (r.sensor_id == SENSOR_LEVEL) {
+            if (!have_level)
+                last_level = r, have_level = 1;
+            if (!have_rlevel && is_reading(&r))
+                read_level = r, have_rlevel = 1;
         }
-        if (have_soil && have_level && have_start && have_recov && have_gap)
+        if (have_rsoil && have_rlevel && have_start && have_recov && have_gap)
             break;
     }
 
-    char val[48], age[40], wall[32];
-    if (have_soil) {
-        fmt_value(&last_soil, val, sizeof val);
-        fmt_age(&last_soil, age, sizeof age);
-        printf("soil:       %-14s seq %-8u %s\n", val, last_soil.seq, age);
-    } else {
-        printf("soil:       no samples\n");
-    }
-    if (have_level) {
-        fmt_value(&last_level, val, sizeof val);
-        fmt_age(&last_level, age, sizeof age);
-        printf("level:      %-14s seq %-8u %s\n", val, last_level.seq, age);
-    } else {
-        printf("level:      no samples\n");
-    }
+    struct eng_params p;
+    eng_params_default(&p); /* the same stale_ms the hub's engine uses (hub -t doesn't change it) */
+    char wall[32];
+    print_sensor("soil:", have_soil, &last_soil, have_rsoil, &read_soil, p.stale_ms);
+    print_sensor("level:", have_level, &last_level, have_rlevel, &read_level, p.stale_ms);
     if (have_start) {
         fmt_wall(last_start.wall_s, wall, sizeof wall);
         printf("last START: seq %u at %s\n", last_start.seq, wall);
