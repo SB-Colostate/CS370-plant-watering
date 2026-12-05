@@ -24,6 +24,7 @@ static unsigned rec_kind(enum eng_event_kind k)
     case ENG_EV_ACK: return REC_EV_ACK;
     case ENG_EV_PHASE: return REC_EV_PHASE;
     case ENG_EV_BLOCKS: return REC_EV_BLOCKS;
+    case ENG_EV_ACK_SAVED: return REC_EV_ACK_SAVED;
     case ENG_EV_NONE: break;
     }
     return 0;
@@ -40,6 +41,7 @@ static enum eng_event_kind eng_kind(const struct record *r)
     case REC_EV_ACK: return ENG_EV_ACK;
     case REC_EV_PHASE: return ENG_EV_PHASE;
     case REC_EV_BLOCKS: return ENG_EV_BLOCKS;
+    case REC_EV_ACK_SAVED: return ENG_EV_ACK_SAVED;
     default: return ENG_EV_NONE; /* samples, START, GAP...: only the time is used */
     }
 }
@@ -207,4 +209,53 @@ int water_close(struct water *w)
     if (w->engine_ready && w->s)
         return from_pump(w, &rep); /* the engine logs how the watering ended, if one was running */
     return 0;
+}
+
+/* Saves out's events (from_engine) after checking that it holds the durable event `kind`.
+ * Returns 0, the save error, or -1 if the event was missing (nothing to save: stay locked out). */
+static int save_ack_step(struct water *w, const struct eng_out *out, enum eng_event_kind kind,
+                         enum eng_lock reason)
+{
+    const char *name = kind == ENG_EV_ACK ? "ACK" : "ACK_SAVED";
+    int has = 0;
+    for (unsigned i = 0; i < out->n_events; i++)
+        if (out->ev[i].kind == kind && out->ev[i].durable)
+            has = 1;
+    int rc = from_engine(w, out);
+    if (rc != 0) {
+        fprintf(stderr, "water: %s of %s not saved: still locked out\n", name, eng_lock_name(reason));
+        return rc;
+    }
+    if (!has) { /* never expected: the engine emits it whenever the step applies */
+        fprintf(stderr, "water: engine emitted no %s for %s: still locked out\n", name, eng_lock_name(reason));
+        return -1;
+    }
+    return 0;
+}
+
+int water_ack(struct water *w, enum eng_lock reason)
+{
+    enum eng_phase ph = w->engine_ready ? eng_phase(&w->e) : ENG_IDLE;
+    enum eng_lock cur = w->engine_ready ? eng_lock_reason(&w->e) : ENG_LOCK_NONE;
+    if (ph != ENG_LOCKOUT || cur != reason) {
+        fprintf(stderr, "water: ACK of %s ignored: engine %s, lock %s\n", eng_lock_name(reason),
+                w->engine_ready ? eng_phase_name(ph) : "not started", eng_lock_name(cur));
+        return 0;
+    }
+
+    /* from_engine appends each event with its durability (STORE_DURABLE: write + fdatasync) and
+     * returns nonzero, without acting on the request, as soon as one save fails. Each step below
+     * runs only if the previous record was saved; until step 3 the engine stays locked out. */
+    struct eng_out out;
+    eng_acknowledge(&w->e, mono_ns(), &out); /* 1: the ACK */
+    int rc = save_ack_step(w, &out, ENG_EV_ACK, reason);
+    if (rc != 0)
+        return rc < 0 ? 0 : rc;
+    eng_ack_saved(&w->e, mono_ns(), &out); /* 2: the ACK is on disk; save ACK_SAVED, the proof */
+    rc = save_ack_step(w, &out, ENG_EV_ACK_SAVED, reason);
+    if (rc != 0)
+        return rc < 0 ? 0 : rc;
+    eng_ack_committed(&w->e, mono_ns(), &out); /* 3: ACK_SAVED is on disk: clear the fault */
+    fprintf(stderr, "water: lockout %s acknowledged (ACK and ACK_SAVED saved)\n", eng_lock_name(reason));
+    return from_engine(w, &out);
 }

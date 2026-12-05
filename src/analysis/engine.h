@@ -184,6 +184,8 @@ enum eng_event_kind {
     ENG_EV_DIAG = 4,         /* value = enum eng_diag */
     ENG_EV_LOCKOUT = 5,      /* value = enum eng_lock; durable */
     ENG_EV_ACK = 6,          /* a person cleared the lockout; value = the reason it had; durable */
+    ENG_EV_ACK_SAVED = 7,    /* the ACK just before it was saved durably; value = the same reason;
+                              * durable. Emitted only after the hub confirmed the ACK's save. */
 };
 /* Every watering attempt (WATER_INTENT) is closed by exactly one durable DIAG or LOCKOUT event.
  * After a restart, an intent with neither is an unfinished watering. */
@@ -211,7 +213,7 @@ struct eng_out {
     struct eng_event ev[ENG_MAX_EVENTS];
 };
 
-/* WATER_INTENT, DIAG, LOCKOUT and ACK are critical: they may use the reserved slots. */
+/* WATER_INTENT, DIAG, LOCKOUT, ACK and ACK_SAVED are critical: they may use the reserved slots. */
 bool eng_event_is_critical(enum eng_event_kind k);
 /* Appends one event. Non-critical events may use only ENG_MAX_EVENTS - ENG_RESERVED_EVENTS
  * slots. Returns false (and counts the drop) if the event did not fit. */
@@ -277,11 +279,13 @@ struct eng {
     bool r_overflow;
     uint64_t restored;        /* WATER_INTENT events accepted */
     bool r_open;              /* the last WATER_INTENT replayed has no closing DIAG/LOCKOUT */
-    bool r_locked;            /* a lockout replayed with no ACK after it */
+    bool r_locked;            /* a lockout replayed with no confirmed ACK after it */
     enum eng_lock r_lock_reason;
+    bool r_ack;               /* the record replayed last was an ACK of r_lock_reason */
 
     uint32_t inconclusive_run; /* INCONCLUSIVE results since the last OK or ACK */
     bool ack_pending;          /* ACK emitted, not yet confirmed saved by the hub */
+    bool ack_saved_pending;    /* ACK_SAVED emitted, not yet confirmed saved by the hub */
 
     /* The current watering. */
     uint64_t requested_ns;      /* START requested */
@@ -323,9 +327,12 @@ void eng_on_sample(struct eng *e, const struct record *r, struct eng_out *out);
  *     and request STOP). The first live input calls it if the hub forgets.
  * What is rebuilt:
  *   - rate limit and daily cap, from WATER_INTENT;
- *   - a lockout with no ACK after it, from LOCKOUT, or derived from a fault DIAG or from the
- *     INCONCLUSIVE run reaching max_inconclusive (in case the LOCKOUT record itself was lost);
- *   - the INCONCLUSIVE run (DIAG OK and ACK reset it);
+ *   - a lockout, from LOCKOUT, or derived from a fault DIAG or from the INCONCLUSIVE run reaching
+ *     max_inconclusive (in case the LOCKOUT record itself was lost). Only a CONFIRMED
+ *     acknowledgement clears it: an ACK of the current lock reason IMMEDIATELY followed by an
+ *     ACK_SAVED of the same reason (no other record of any kind between them). An ACK alone, an
+ *     ACK_SAVED alone, a pair for another reason, or a pair split by another record clears nothing;
+ *   - the INCONCLUSIVE run (DIAG OK and a confirmed acknowledgement reset it);
  *   - an intent with no closing DIAG/LOCKOUT: ENG_LOCK_UNFINISHED_WATERING.
  * Times: t_ns is the record's CLOCK_MONOTONIC time, which restarts at every boot. The engine
  * sees a reboot wherever the time goes backwards and joins the boots end to end, counting the
@@ -336,18 +343,26 @@ void eng_on_sample(struct eng *e, const struct record *r, struct eng_out *out);
 void eng_restore_event(struct eng *e, enum eng_event_kind kind, int32_t value, uint64_t t_ns);
 void eng_restore_done(struct eng *e, struct eng_out *out);
 
-/* Clearing a lockout takes two steps, so a fault is never cleared without a saved record of it:
- *   1. eng_acknowledge(): a person has looked at the plant. Emits a durable ACK and marks it
- *      pending. The engine STAYS in ENG_LOCKOUT (and keeps requesting STOP) until step 2.
+/* Clearing a lockout takes three steps, so a fault is cleared only once a record proving that the
+ * acknowledgement reached the disk is itself on its way there:
+ *   1. eng_acknowledge(): a person has looked at the plant. Emits a durable ACK (value = the lock
+ *      reason) and marks it pending. The engine STAYS in ENG_LOCKOUT (and keeps requesting STOP).
  *      Calling it again while pending emits the ACK again (for a hub that retries the save).
- *   2. eng_ack_saved(): the hub calls this only after the ACK record was appended durably. Only
- *      now: back to IDLE, the INCONCLUSIVE run reset. If the save fails the hub must not call it;
- *      after a restart the ACK is not in the log, so the lockout is restored.
- * The rate limit and daily cap are NOT reset. Both are no-ops unless locked out. An ACK replayed
- * by eng_restore_event() is already on disk and counts as saved.
- * (Getting the acknowledgement to the engine is the hub's job: plantctl -> hub.) */
+ *   2. eng_ack_saved(): the hub calls this only after the ACK was appended durably (write and
+ *      fdatasync both succeeded). Emits a durable ACK_SAVED of the same reason. Still locked out.
+ *   3. eng_ack_committed(): the hub calls this only after the ACK_SAVED was appended durably. Only
+ *      now: back to IDLE, the INCONCLUSIVE run reset.
+ * If a save fails the hub must not call the next step (and exits). Why two records: after a
+ * failed fdatasync nobody can say whether the ACK's bytes reached the disk, and they may still
+ * be read back after a restart. ACK_SAVED is written only after the ACK's fdatasync succeeded,
+ * so an ACK_SAVED in the log proves its ACK was confirmed durable; replay (eng_restore_event)
+ * clears a lockout only for that pair. An ACK_SAVED whose own fdatasync failed may still be read
+ * back after a restart; that is accepted, because its ACK was already confirmed.
+ * The rate limit and daily cap are NOT reset. All three are no-ops unless locked out and called
+ * in order. (Getting the acknowledgement to the engine is the hub's job: plantctl -> hub.) */
 void eng_acknowledge(struct eng *e, uint64_t now_ns, struct eng_out *out);
 void eng_ack_saved(struct eng *e, uint64_t now_ns, struct eng_out *out);
+void eng_ack_committed(struct eng *e, uint64_t now_ns, struct eng_out *out);
 
 /* Call at least once per second. Drives the time-based rules. */
 void eng_tick(struct eng *e, uint64_t now_ns, struct eng_out *out);

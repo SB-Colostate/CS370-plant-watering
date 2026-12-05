@@ -28,7 +28,8 @@ on the bench).
 
 **Not done yet:**
 - Pump control as its own process; the supervisor (mechanism E is incomplete without it).
-- Clearing a lockout: `plantctl ack` → `MSG_ACK` → `eng_acknowledge` / `eng_ack_saved` (§5).
+- Clearing a lockout on the Pi: `plantctl ack` → `MSG_ACK` → `water_ack()` is built and tested on
+  a PC (§5), not yet run on the Pi.
 - GPIO relay backend (needs the pump and the Pi).
 - `plantctl status` showing the engine's phase, blocks and lockout (§7).
 - On the Pi: `make test`, `make asan` (valgrind), calibration of every `CFG_ENG_*` placeholder,
@@ -53,8 +54,9 @@ The event kind is the top 4 bits of `flags`, so at most 15 kinds; 1–4 are used
 | `REC_EV_ACK` | 8 | `ENG_EV_ACK` | lock reason that was cleared | **yes** |
 | `REC_EV_PHASE` | 9 | `ENG_EV_PHASE` | `enum eng_phase` | no |
 | `REC_EV_BLOCKS` | 10 | `ENG_EV_BLOCKS` | block bitmask | no |
+| `REC_EV_ACK_SAVED` | 11 | `ENG_EV_ACK_SAVED` | lock reason (same as the `ACK` before it) | **yes**; added for §5 |
 
-That uses 10 of 15. "Durable" means appended with `STORE_DURABLE` (fdatasync before returning).
+That uses 11 of 15. "Durable" means appended with `STORE_DURABLE` (fdatasync before returning).
 Every `WATER_INTENT` is closed by exactly one durable `DIAG` or `LOCKOUT`; restore relies on that.
 
 ## 2. Hub startup order (`src/hub/hub.c`)
@@ -99,16 +101,82 @@ can be compared directly.
 
 ## 5. Clearing a lockout (`src/common/msg.h`, `plantctl`)
 
-`plantctl` stays read-only on the log. Proposal: `plantctl ack` sends one datagram to `hub.sock` with
-a new `MSG_ACK` type (same 32-byte `struct plant_msg`, new `type`). The hub validates it like
-samples, then:
-1. `eng_acknowledge(&e, mono_ns(), &out)` and handle `out`: it emits a durable `ACK`. The engine
-   **stays locked out** (and keeps requesting STOP) at this point.
-2. Only if that `ACK` was appended with `STORE_DURABLE` successfully:
-   `eng_ack_saved(&e, mono_ns(), &out)`. Only now is the fault cleared. If the save failed, do not
-   call it (and exit as in §3); after the restart the `ACK` is not in the log, so the lockout returns.
+`plantctl` stays read-only on the log. `plantctl ack REASON` sends one datagram to `hub.sock`; the
+hub hands it to `water_ack()`.
 
-The rate limit and daily cap are deliberately **not** reset by an ACK.
+**Built: `water_ack(w, reason)` (`src/hub/water.c`, tested in `tests/test_water_ack.c`).**
+- Not locked out, or locked out for a different reason: nothing is saved or changed; one stderr
+  line; returns 0 (the hub keeps running). An ACK can only clear the fault it names.
+- Otherwise three steps, each only if the previous record was saved. `from_engine()` appends with
+  `STORE_DURABLE` (write, then `fdatasync`) and returns the error, without acting on the request,
+  if either fails; `water_ack` then returns it and the engine is **still locked out**.
+  1. `eng_acknowledge()`: a durable `ACK` (value = lock reason). Still locked out.
+  2. `eng_ack_saved()`: the `ACK` is confirmed durable; a durable `ACK_SAVED` (same value). Still
+     locked out.
+  3. `eng_ack_committed()`: the `ACK_SAVED` is saved too; only now is the fault cleared (IDLE).
+- The rate limit and daily cap are deliberately **not** reset.
+
+**Why two records (`ACK` + `ACK_SAVED`).** After a failed `fdatasync` nobody can tell whether the
+record's bytes reached the medium: they may already be there, may never get there, and may be read
+back (and later made durable by another sync) after a restart. So an `ACK` alone must never clear a
+lockout. `ACK_SAVED` is written only after the `ACK`'s `fdatasync` returned success, so its presence
+proves that. Replay (`eng_restore_event`) clears a lockout **only** for an `ACK` of the current lock
+reason **immediately** followed by an `ACK_SAVED` of the same reason. An `ACK` alone, an
+`ACK_SAVED` alone, a pair for another reason, mismatched reasons, or any record between the two
+leaves the lockout in place.
+
+| Failure | After a restart |
+|---|---|
+| `ACK` write fails, or the hub dies before writing it | locked (no `ACK`) |
+| `ACK` written, its `fdatasync` fails (bytes may or may not survive) | locked (no `ACK_SAVED`) |
+| `ACK` saved, the hub dies before `ACK_SAVED` | locked |
+| `ACK_SAVED` write fails, or a torn record (cut by recovery) | locked |
+| `ACK_SAVED` written, its `fdatasync` fails, record read back | **cleared**: accepted, because its `ACK` was already confirmed durable |
+| `ACK_SAVED` written, its `fdatasync` fails, record lost | locked |
+
+Limit: this relies on `fdatasync` success meaning the data is on the medium. A device that reports a
+flush it did not do can lose both records in a power cut; the result is still locked out. Recovery
+keeps only the valid prefix of the log, so an `ACK_SAVED` can never survive without the `ACK` before
+it.
+
+**Built: the message, the hub side and `plantctl ack` (`tests/it_plantctl_ack.sh`).**
+- `msg.h`: `#define MSG_ACK 2`. Same 32-byte `struct plant_msg`: `type = MSG_ACK`,
+  `sensor_id = SENSOR_SYSTEM`, `value` = the `enum eng_lock` being acknowledged (1..9),
+  `sampler_pid` = the sender's pid (information only), `sampler_seq = 0`, `flags = 0`,
+  `mono_ns` = send time (information only), padding 0.
+- `hub.c`: a datagram of the right length, magic and version with `type == MSG_ACK` is handled
+  **before** the sampler bookkeeping, so an ACK is never counted as a sampler restart or a gap;
+  `msg_valid` stays samples-only and every other datagram takes exactly the old path.
+  `handle_ack()` rejects (logged, rate-limited, counted as `acks_rejected`; nothing else happens):
+  no credentials, a sender uid other than `geteuid()`, any field above out of spec, a reason
+  outside 1..9. Otherwise `rc = water_ack(&w, reason)`, which decides whether it applies (locked
+  out for exactly that reason at that moment). A nonzero `rc` ends the loop like a failed
+  `water_on_sample` (the hub exits; the lockout survives the restart).
+- **Sender check:** `hub.sock` is an unconnected `SOCK_DGRAM`, so `SO_PEERCRED` does not apply.
+  The hub sets `SO_PASSCRED` and receives with `recvmsg()`: the kernel attaches every sender's
+  `SCM_CREDENTIALS` (pid, uid, gid), which an unprivileged sender cannot forge. Senders need no
+  change. Side effect: a sender with an unbound socket (the sampler, `plantctl`) is auto-bound to
+  an abstract address; nothing uses it.
+- **Socket mode:** `hub.sock` is created `0600` (`umask(0177)` around `bind()` only). Sending to a
+  Unix socket needs write permission on it, so only the hub's user (and root) can send. The sampler
+  must therefore run as the hub's user, as it does in every test and the run instructions (it
+  shares the data directory). A process of another user cannot send samples or ACKs any more;
+  before, the mode followed the umask (typically `0755`, which already denied other users).
+- **`plantctl ack REASON`** (name or number; `-w ms` sets the wait, default 5000):
+  1. Replays the log like `status`. No lockout → exit 5; a different reason → exit 6; no hub
+     holding `LOCK` → exit 7. Nothing is sent in these cases. This check only avoids pointless
+     requests; the hub decides.
+  2. Notes the record count N, sends one `MSG_ACK` (send failure → exit 7).
+  3. Polls the log every 50 ms for a **new** pair: an `ACK` of REASON at index ≥ N immediately
+     followed by its `ACK_SAVED` → exit 0. An older pair (before N) never counts.
+  4. The hub stops (releases `LOCK`) before the pair → exit 7, saying whether a lone `ACK` was
+     logged. No pair in time → replays again and reports the state now: still locked → exit 8;
+     otherwise 5 or 6. No reply channel: if the hub is down, nothing is applied later.
+- **Races:** if the lockout changes between plantctl's check and the hub reading the message,
+  `water_ack` ignores it (logged) and plantctl times out and reports the current state. Two
+  concurrent `plantctl ack` for the same reason: the first clears it, the second's message is
+  ignored, but the second also sees the first's new pair (index ≥ its N) and reports success,
+  which is true: the lockout it named was acknowledged.
 
 ## 6. What must stay independent of the engine (pump control + supervisor)
 
