@@ -1,7 +1,7 @@
 # DESIGN.md — Fault Aware Self Watering Plant System
 
 **Team:** Samuel Berman · Jim Guadagnoli
-**Milestone:** M2 design document · **Version:** 0.1 (2026-10-28)
+**Milestone:** M2 design document, updated for the final submission · **Version:** 0.2 (2026-12-04); §11 lists what M2 got wrong
 **Repo:** SB-Colostate/CS370-plant-watering · **Builds on:** `PROBLEM.md` (M1). §10 lists what changed since the memo.
 
 > Items marked **[TEAM]** are open decisions we still have to agree on before submitting.
@@ -192,3 +192,31 @@ The problem, the users, and the mechanisms (**E** and **D**) are unchanged. The 
 | Pump and/or solenoid valves | **Pump only** (on order; simulated until it arrives) | One actuator is enough for one pot per device. **[TEAM]** confirm whether Sam's build uses a valve. |
 | No run-time limit stated | **Hard 10-minute cap per pump run** | Backs up the memo's rule that a hung process must never leave water running (§3). |
 
+
+---
+
+## 11. What the M2 design got wrong (changelog to M4/M5)
+
+Sections 1–10 are the M2 design with small M3 updates. This section records where the build ended
+up differently and why. Where something is not built yet it says so; nothing here is a Pi
+measurement unless it says it is.
+
+| M2 said | What we built / decided | Why |
+|---|---|---|
+| State machine `IDLE → NEEDS_WATER → WATERING → VERIFYING`, with `FAULT_*` states (§3) | Engine phases `IDLE → DRY_DWELL → START_REQUESTED → WATERING → VERIFYING → IDLE`, plus `LOCKOUT` (`src/analysis/engine.h`). Transient problems (stale sensor, no echo, soil rail, reservoir low, warm-up after start, rate limit, daily cap) are **block bits**, not states: they clear on their own. Faults that need a person are **lockout reasons** (`PUMP_NO_FLOW`, `LEAK_OR_PROBE_OUT`, `LEVEL_NOT_TRACKING`, `PUMP_TIMEOUT`, `UNFINISHED_WATERING`, `ACTUATOR`, `UNEXPECTED_PUMP`, `INTERNAL`, `TOO_MANY_INCONCLUSIVE`). | One `FAULT_*` state could not say whether the problem clears by itself. `START_REQUESTED` exists because "we asked for the pump" and "pump control says it is running" are different facts; a start that is never confirmed is an actuator fault. |
+| Verification table with five outcomes, including `CHANNELING` (§3) | `OK`, `PUMP_NO_FLOW`, `LEAK_OR_PROBE_OUT`, `LEVEL_NOT_TRACKING`, `INCONCLUSIVE`, `CANCELLED`. `CHANNELING` is reserved but not implemented. Three `INCONCLUSIVE` in a row lock out. | We have never recorded a channeling episode, so there is nothing to tune a detector against. Small or noisy changes needed their own answer instead of being forced into a fault. |
+| Drying-rate slope to predict the next watering (§3) | Not built. | Not needed for a safe decision; would need real drying data. |
+| Pump cap enforced by a hub `timerfd`, with the supervisor killing the hub (§3) | Pump control (`src/actuator/pump.c`) enforces the 10-min cap (`CFG_PUMP_CAP_MS`) and switches OFF by itself if the hub goes quiet (`CFG_PUMP_HUB_TIMEOUT_MS`, 5 s). `pumpd` runs it as its own process (PR #7). **Interim:** the hub still runs pump control in-process with a simulated relay; the supervisor is not built. | `it_engine.sh` scenario 3 showed that with pump control inside the hub, `kill -9` of the hub left the (simulated) relay ON until the next hub start. A cutoff living in the process it protects against cannot work. |
+| An unfinished watering locks out "until a human acknowledges" (§7) | Lockouts survive restarts by replaying the whole log. Acknowledging needs two durable records, `ACK` then `ACK_SAVED`, and replay clears a lockout only for that adjacent pair (PR #9, open). `plantctl ack` sends `MSG_ACK`, accepted only from the hub's own uid (PR #10, draft). | A failed `fdatasync` can leave the ACK on disk anyway; with one record, a restart could clear a lockout nobody had confirmed. Reproduced in a test before the fix. |
+| Event records only "intent / complete / diagnosis" (§4) | Engine event kinds 5–11 in the log: `WATER_INTENT`, `DIAG`, `LOCKOUT`, `ACK`, `PHASE`, `BLOCKS`, `ACK_SAVED` (`docs/engine-hub-integration.md` §1). | Restart replay and `plantctl status` need the engine's decisions, not only its samples. |
+| Restarts: restore "when it last watered" (§2 D) | Replay rebuilds the rate limit, daily cap and lockouts. Reboots are detected where `CLOCK_MONOTONIC` goes backwards in the log, and boots are joined with downtime counted as zero. | The first rule (treat any "future" time as now) was safe but starved the plant: 3 of 18 possible waterings over a simulated 6 days. The lower-bound rule gave 15 of 18, limits never exceeded (`test_watering`). |
+| 30-day raw retention, hourly rollups, rotation, a disk-free check (§4, §7) | Not built. One append-only file; startup replays all of it. | Out of time. ~5.5 MB/day is fine for the soak; a long-running device needs segments or checkpoints. |
+| Supervisor heartbeat text log `plant.log` (§4) | Supervisor not built. `pumpd` has a heartbeat (`--heartbeat-fd`). Constants exist in `config.h` (`CFG_STATUS_PERIOD_MS`, backoff) for the supervisor. | Integration work still in progress (Jim). Required for the 48 h soak. |
+| An exact soil reading of 0 treated as ordinary data | An exact 0 raises the `SOIL_RAIL` block at once (§7 note). | M3 showed the probe reads 0 in air, so a pulled probe looks like very dry soil. |
+| `make check-boundary` (§9) | Not added. | The boundary is still true (no network code in `src/`; Python only in `tools/`), but there is no make target for it. |
+| HC-SR04 moves to Pi GPIO with its own sampler (§1) | Still on the Uno, one sampler for both sensors. | Not needed for the two-sensor pipeline; one less moving part before the soak. |
+| Ownership: Sam on store and hub (§8, M2) | Store, sampler and hub receive path: Jim. Watering engine (`src/analysis`), `src/hub/water.c`, pump control and `pumpd`, `plantctl status` / `ack`: Sam. Sam edited `hub.c`/`msg.h` for `MSG_ACK` with Jim as reviewer (PR #10). **[TEAM]** Jim to confirm. | Matches who wrote what (git history). |
+
+**Still placeholders:** every `CFG_ENG_*` threshold marked `UNMEASURED` in `src/common/config.h`
+(soil dry/wet bands, tank distances, dose, verify window, noise levels). They must be calibrated on
+the real pot and tank before any accuracy claim. **The pump is still simulated.**
