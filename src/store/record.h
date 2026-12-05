@@ -36,9 +36,12 @@ enum {
     REC_EV_ACK = 8,             /* value = the lock reason cleared; durable */
     REC_EV_PHASE = 9,           /* value = enum eng_phase */
     REC_EV_BLOCKS = 10,         /* value = engine block bitmask */
+    REC_EV_ACK_SAVED = 11,      /* value = the lock reason; durable; written only after the ACK
+                                 * just before it was saved durably. Replay clears a lockout only
+                                 * for an ACK immediately followed by its ACK_SAVED. */
 };
 /* The kind is stored in the top 4 bits of flags. */
-_Static_assert(REC_EV_BLOCKS <= 15, "event kinds must fit in 4 bits");
+_Static_assert(REC_EV_ACK_SAVED <= 15, "event kinds must fit in 4 bits");
 
 #define REC_EVENT_FLAGS(kind) ((uint8_t)(REC_F_EVENT | ((unsigned)(kind) << 4)))
 #define REC_EVENT_KIND(flags) ((unsigned)(flags) >> 4)

@@ -32,6 +32,7 @@ static const char *event_name(unsigned kind)
     case REC_EV_ACK: return "ACK";
     case REC_EV_PHASE: return "PHASE";
     case REC_EV_BLOCKS: return "BLOCKS";
+    case REC_EV_ACK_SAVED: return "ACK_SAVED";
     default: return "EVENT?";
     }
 }
@@ -59,6 +60,7 @@ static void fmt_value(const struct record *r, char *out, size_t n)
         case REC_EV_DIAG: snprintf(out, n, "%s %s", event_name(kind), eng_diag_name((enum eng_diag)r->value)); break;
         case REC_EV_LOCKOUT: snprintf(out, n, "%s %s", event_name(kind), eng_lock_name((enum eng_lock)r->value)); break;
         case REC_EV_ACK: snprintf(out, n, "%s cleared=%s", event_name(kind), eng_lock_name((enum eng_lock)r->value)); break;
+        case REC_EV_ACK_SAVED: snprintf(out, n, "%s %s", event_name(kind), eng_lock_name((enum eng_lock)r->value)); break;
         case REC_EV_PHASE: snprintf(out, n, "%s %s", event_name(kind), eng_phase_name((enum eng_phase)r->value)); break;
         case REC_EV_BLOCKS: snprintf(out, n, "%s 0x%02x", event_name(kind), (unsigned)r->value); break;
         default: snprintf(out, n, "%s", event_name(kind)); break;
