@@ -28,9 +28,8 @@ on the bench).
 
 **Not done yet:**
 - Pump control as its own process; the supervisor (mechanism E is incomplete without it).
-- Clearing a lockout: `plantctl ack` → `MSG_ACK` → hub. The hub side, `water_ack()`
-  (durable `ACK`, then durable `ACK_SAVED`, then the fault clears), is built and tested; the message, its handling
-  in `hub.c` and `plantctl ack` are not (§5).
+- Clearing a lockout on the Pi: `plantctl ack` → `MSG_ACK` → `water_ack()` is built and tested on
+  a PC (§5), not yet run on the Pi.
 - GPIO relay backend (needs the pump and the Pi).
 - `plantctl status` showing the engine's phase, blocks and lockout (§7).
 - On the Pi: `make test`, `make asan` (valgrind), calibration of every `CFG_ENG_*` placeholder,
@@ -140,24 +139,44 @@ flush it did not do can lose both records in a power cut; the result is still lo
 keeps only the valid prefix of the log, so an `ACK_SAVED` can never survive without the `ACK` before
 it.
 
-**Proposed interface (⚑ to agree with Jim; not implemented):**
+**Built: the message, the hub side and `plantctl ack` (`tests/it_plantctl_ack.sh`).**
 - `msg.h`: `#define MSG_ACK 2`. Same 32-byte `struct plant_msg`: `type = MSG_ACK`,
   `sensor_id = SENSOR_SYSTEM`, `value` = the `enum eng_lock` being acknowledged (1..9),
-  `sampler_pid` = plantctl's pid, `sampler_seq = 0`, `flags = 0`, `mono_ns` = send time
-  (informational), padding 0.
-- `hub.c`: check `type` **before** the sampler bookkeeping, so an ACK is never counted as a sampler
-  restart or a gap. Validate the fields above (`msg_valid` stays samples-only), then
-  `rc = water_ack(&w, (enum eng_lock)m.value)`. A nonzero `rc` ends the loop exactly like a failed
+  `sampler_pid` = the sender's pid (information only), `sampler_seq = 0`, `flags = 0`,
+  `mono_ns` = send time (information only), padding 0.
+- `hub.c`: a datagram of the right length, magic and version with `type == MSG_ACK` is handled
+  **before** the sampler bookkeeping, so an ACK is never counted as a sampler restart or a gap;
+  `msg_valid` stays samples-only and every other datagram takes exactly the old path.
+  `handle_ack()` rejects (logged, rate-limited, counted as `acks_rejected`; nothing else happens):
+  no credentials, a sender uid other than `geteuid()`, any field above out of spec, a reason
+  outside 1..9. Otherwise `rc = water_ack(&w, reason)`, which decides whether it applies (locked
+  out for exactly that reason at that moment). A nonzero `rc` ends the loop like a failed
   `water_on_sample` (the hub exits; the lockout survives the restart).
-- **Sender check, proposed as required:** an ACK clears a safety lockout, so the hub accepts it only
-  from the hub's own user. `hub.sock` is an unconnected `SOCK_DGRAM`, so `SO_PEERCRED` does not
-  apply: enable `SO_PASSCRED` on the socket, receive with `recvmsg()`, and reject an ACK whose
-  `SCM_CREDENTIALS` uid is not `geteuid()` (logged, nothing else happens). Also create the socket
-  `0600` instead of relying on the umask. Sample handling is unchanged.
-- `plantctl ack REASON`: refuses unless the log (the same replay as `status`) shows a lockout for
-  REASON, sends the datagram, then waits up to 5 s for a new `ACK` + `ACK_SAVED` pair with that
-  value to appear in the log (an `ACK` alone is not success). Exit 0 if it does, 1 (with why)
-  if not. No reply channel: if the hub is down, nothing is applied later by accident.
+- **Sender check:** `hub.sock` is an unconnected `SOCK_DGRAM`, so `SO_PEERCRED` does not apply.
+  The hub sets `SO_PASSCRED` and receives with `recvmsg()`: the kernel attaches every sender's
+  `SCM_CREDENTIALS` (pid, uid, gid), which an unprivileged sender cannot forge. Senders need no
+  change. Side effect: a sender with an unbound socket (the sampler, `plantctl`) is auto-bound to
+  an abstract address; nothing uses it.
+- **Socket mode:** `hub.sock` is created `0600` (`umask(0177)` around `bind()` only). Sending to a
+  Unix socket needs write permission on it, so only the hub's user (and root) can send. The sampler
+  must therefore run as the hub's user, as it does in every test and the run instructions (it
+  shares the data directory). A process of another user cannot send samples or ACKs any more;
+  before, the mode followed the umask (typically `0755`, which already denied other users).
+- **`plantctl ack REASON`** (name or number; `-w ms` sets the wait, default 5000):
+  1. Replays the log like `status`. No lockout → exit 5; a different reason → exit 6; no hub
+     holding `LOCK` → exit 7. Nothing is sent in these cases. This check only avoids pointless
+     requests; the hub decides.
+  2. Notes the record count N, sends one `MSG_ACK` (send failure → exit 7).
+  3. Polls the log every 50 ms for a **new** pair: an `ACK` of REASON at index ≥ N immediately
+     followed by its `ACK_SAVED` → exit 0. An older pair (before N) never counts.
+  4. The hub stops (releases `LOCK`) before the pair → exit 7, saying whether a lone `ACK` was
+     logged. No pair in time → replays again and reports the state now: still locked → exit 8;
+     otherwise 5 or 6. No reply channel: if the hub is down, nothing is applied later.
+- **Races:** if the lockout changes between plantctl's check and the hub reading the message,
+  `water_ack` ignores it (logged) and plantctl times out and reports the current state. Two
+  concurrent `plantctl ack` for the same reason: the first clears it, the second's message is
+  ignored, but the second also sees the first's new pair (index ≥ its N) and reports success,
+  which is true: the lockout it named was acknowledged.
 
 ## 6. What must stay independent of the engine (pump control + supervisor)
 

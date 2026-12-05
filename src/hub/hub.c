@@ -1,4 +1,5 @@
-/* hub: receives sampler datagrams and appends them to the log (mechanism D).
+/* hub: receives sampler datagrams and appends them to the log (mechanism D), and lockout
+ * acknowledgements (MSG_ACK) from plantctl, accepted only from the hub's own uid.
  * Recovery runs in store_open at startup; fsync follows the store's batch policy.
  * The watering engine and (for now, SIMULATED) pump control are attached through water.h. */
 #include <errno.h>
@@ -72,12 +73,58 @@ static int bind_socket(const char *path)
         perror("hub: socket");
         return -1;
     }
-    if (bind(fd, (struct sockaddr *)&a, sizeof a) < 0) {
+    /* Every datagram carries its sender's credentials (SCM_CREDENTIALS), so an ACK can be
+     * checked; senders need no change. The socket is created 0600 (owner only): umask is
+     * process-wide, so it is changed only around bind(). */
+    int on = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_PASSCRED, &on, sizeof on) < 0) {
+        perror("hub: SO_PASSCRED");
+        close(fd);
+        return -1;
+    }
+    mode_t old_mask = umask(0177);
+    int brc = bind(fd, (struct sockaddr *)&a, sizeof a);
+    umask(old_mask);
+    if (brc < 0) {
         fprintf(stderr, "hub: bind %s: %s\n", path, strerror(errno));
         close(fd);
         return -1;
     }
     return fd;
+}
+
+/* An MSG_ACK datagram (same length, magic and version as a sample): checks its sender and fields,
+ * then hands it to water_ack(), which is the authority on whether it applies (the lockout and its
+ * reason at that moment). Anything rejected here changes nothing and is logged (rate-limited).
+ * Returns water_ack()'s result: 0, or nonzero if a save failed (the hub then exits). */
+static int handle_ack(struct water *w, const struct plant_msg *m, struct msghdr *mh,
+                      unsigned long *ack_rejected)
+{
+    const struct ucred *cred = NULL;
+    if (!(mh->msg_flags & MSG_CTRUNC))
+        for (struct cmsghdr *c = CMSG_FIRSTHDR(mh); c; c = CMSG_NXTHDR(mh, c))
+            if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_CREDENTIALS &&
+                c->cmsg_len == CMSG_LEN(sizeof(struct ucred)))
+                cred = (const struct ucred *)CMSG_DATA(c);
+    const char *why = NULL;
+    if (!cred)
+        why = "no sender credentials";
+    else if (cred->uid != geteuid())
+        why = "sender is not the hub's user";
+    else if (m->sensor_id != SENSOR_SYSTEM || m->flags != 0 || m->pad0 != 0 || m->pad1 != 0 ||
+             m->sampler_seq != 0)
+        why = "malformed";
+    else if (m->value < ENG_LOCK_PUMP_NO_FLOW || m->value > ENG_LOCK_TOO_MANY_INCONCLUSIVE)
+        why = "unknown lockout reason";
+    if (why) {
+        if ((*ack_rejected)++ % 60 == 0)
+            fprintf(stderr, "hub: ACK rejected (%s; uid %ld pid %ld), acks_rejected=%lu\n", why,
+                    cred ? (long)cred->uid : -1L, cred ? (long)cred->pid : -1L, *ack_rejected);
+        return EXIT_OK;
+    }
+    fprintf(stderr, "hub: ACK of %s from pid %ld\n", eng_lock_name((enum eng_lock)m->value),
+            (long)cred->pid);
+    return water_ack(w, (enum eng_lock)m->value);
 }
 
 int main(int argc, char **argv)
@@ -132,7 +179,7 @@ int main(int argc, char **argv)
     }
 
     uint32_t cur_pid = 0, expect_seq = 0;
-    unsigned long received = 0, rejected = 0;
+    unsigned long received = 0, rejected = 0, acks = 0, ack_rejected = 0;
     rc = EXIT_OK;
     while (!stop && rc == EXIT_OK) {
         int due = store_sync_due_ms(&s);
@@ -146,13 +193,29 @@ int main(int argc, char **argv)
         }
         for (;;) {
             struct plant_msg m;
-            ssize_t n = recv(sock, &m, sizeof m, MSG_DONTWAIT | MSG_TRUNC);
+            union {
+                struct cmsghdr align;
+                char buf[CMSG_SPACE(sizeof(struct ucred))];
+            } ctl;
+            struct iovec iov = {.iov_base = &m, .iov_len = sizeof m};
+            struct msghdr mh = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = ctl.buf,
+                                .msg_controllen = sizeof ctl.buf};
+            /* As the former recv(): MSG_TRUNC makes n the datagram's real length. */
+            ssize_t n = recvmsg(sock, &mh, MSG_DONTWAIT | MSG_TRUNC);
             if (n < 0) {
                 if (errno != EAGAIN && errno != EINTR) {
                     perror("hub: recv");
                     rc = EXIT_SYSERR;
                 }
                 break;
+            }
+            /* An ACK never reaches the sampler bookkeeping below (no restart, no gap). */
+            if (n == (ssize_t)sizeof m && m.magic == MSG_MAGIC && m.version == MSG_VERSION &&
+                m.type == MSG_ACK) {
+                acks++;
+                if ((rc = handle_ack(&w, &m, &mh, &ack_rejected)) != EXIT_OK)
+                    break;
+                continue;
             }
             if (n != (ssize_t)sizeof m || !msg_valid(&m)) {
                 if (rejected++ % 60 == 0)
@@ -196,8 +259,9 @@ int main(int argc, char **argv)
     int crc = store_close(&s);
     close(sock);
     unlink(sock_path);
-    fprintf(stderr, "hub: exit %d (received=%lu rejected=%lu syncs=%llu max_sync_us=%llu)\n",
-            rc ? rc : crc, received, rejected, (unsigned long long)s.syncs,
+    fprintf(stderr, "hub: exit %d (received=%lu rejected=%lu acks=%lu acks_rejected=%lu syncs=%llu "
+                    "max_sync_us=%llu)\n",
+            rc ? rc : crc, received, rejected, acks, ack_rejected, (unsigned long long)s.syncs,
             (unsigned long long)s.max_sync_us);
     return rc ? rc : crc;
 }
