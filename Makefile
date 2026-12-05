@@ -29,6 +29,8 @@ PUMPD_OBJS  = $(OBJ)/src/pumpd/pumpmsg.o $(OBJ)/src/pumpd/client.o
 FILTER_OBJS = $(OBJ)/src/analysis/filters.o
 
 PROGS   = $(BIN)/plantctl $(BIN)/sampler $(BIN)/hub $(BIN)/pumpd
+# evaluation helpers: `make eval`, not run by `make test`
+EVAL    = $(BIN)/bench_store
 TESTS   = $(BIN)/test_smoke $(BIN)/test_record $(BIN)/test_store $(BIN)/test_parse \
           $(BIN)/test_engine $(BIN)/test_filters $(BIN)/test_blocks $(BIN)/test_watering \
           $(BIN)/test_pump $(BIN)/test_verify $(BIN)/test_recovery $(BIN)/test_pumpctl \
@@ -37,9 +39,11 @@ HELPERS = $(BIN)/mklog $(BIN)/mkevents $(BIN)/fakeuno $(BIN)/pumpcli $(BIN)/hubm
 SCRIPTS = tests/it_plantctl.sh tests/it_pipeline.sh tests/it_plantctl_events.sh tests/it_engine.sh \
           tests/it_pumpd.sh tests/it_plantctl_ack.sh
 
-.PHONY: all test asan clean
+.PHONY: all test asan clean eval
 
 all: $(PROGS)
+
+eval: $(EVAL)
 
 # Depend on the Makefile so a flag change rebuilds everything.
 $(OBJ)/%.o: %.c Makefile
@@ -54,6 +58,7 @@ $(BIN)/%:
 $(BIN)/test_smoke:  $(OBJ)/tests/test_smoke.o
 $(BIN)/test_record: $(OBJ)/tests/test_record.o $(STORE_OBJS)
 $(BIN)/test_store:  $(OBJ)/tests/test_store.o $(STORE_OBJS)
+$(BIN)/bench_store: $(OBJ)/tests/bench_store.o $(STORE_OBJS)
 $(BIN)/mklog:       $(OBJ)/tests/mklog.o $(STORE_OBJS)
 $(BIN)/mkevents:    $(OBJ)/tests/mkevents.o $(STORE_OBJS)
 $(BIN)/fakeuno:     $(OBJ)/tests/fakeuno.o
