@@ -106,6 +106,10 @@ void eng_restore_event(struct eng *e, enum eng_event_kind kind, int32_t value, u
     if (!e->params_ok || e->live)
         return;
     uint64_t c = restore_clock(e, t_ns);
+    /* An ACK counts only if the very next record is its ACK_SAVED: any record in between (of
+     * any kind) breaks the pair. */
+    bool ack_before = e->r_ack;
+    e->r_ack = false;
 
     /* Already known to be 24 h old (lower bound): it no longer counts. */
     unsigned k = 0;
@@ -127,9 +131,16 @@ void eng_restore_event(struct eng *e, enum eng_event_kind kind, int32_t value, u
                             : ENG_LOCK_INTERNAL); /* unreadable reason: still locked */
         return;
     case ENG_EV_ACK:
-        e->r_locked = false;
-        e->r_lock_reason = ENG_LOCK_NONE;
-        e->inconclusive_run = 0;
+        /* Not a clear by itself: its fdatasync may have failed (engine.h, eng_ack_saved). */
+        e->r_ack = e->r_locked && value == (int32_t)e->r_lock_reason;
+        return;
+    case ENG_EV_ACK_SAVED:
+        /* Proof that the ACK just before it was confirmed durable: the pair clears the lockout. */
+        if (ack_before && e->r_locked && value == (int32_t)e->r_lock_reason) {
+            e->r_locked = false;
+            e->r_lock_reason = ENG_LOCK_NONE;
+            e->inconclusive_run = 0;
+        }
         return;
     case ENG_EV_NONE:
     case ENG_EV_PHASE:

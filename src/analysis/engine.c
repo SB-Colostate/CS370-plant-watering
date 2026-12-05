@@ -107,7 +107,8 @@ int32_t eng_water_height_mm(const struct eng_params *p, int32_t dist_mm)
 
 bool eng_event_is_critical(enum eng_event_kind k)
 {
-    return k == ENG_EV_WATER_INTENT || k == ENG_EV_DIAG || k == ENG_EV_LOCKOUT || k == ENG_EV_ACK;
+    return k == ENG_EV_WATER_INTENT || k == ENG_EV_DIAG || k == ENG_EV_LOCKOUT || k == ENG_EV_ACK ||
+           k == ENG_EV_ACK_SAVED;
 }
 
 bool eng_out_push(struct eng_out *out, enum eng_event_kind kind, int32_t value, bool durable)
@@ -147,7 +148,8 @@ const char *eng_check_output(const struct eng *e, const struct eng_out *out)
     if (out->dropped_critical > 0)
         return "a critical event did not fit";
     if (count_kind(out, ENG_EV_WATER_INTENT) > 1 || count_kind(out, ENG_EV_DIAG) > 1 ||
-        count_kind(out, ENG_EV_LOCKOUT) > 1 || count_kind(out, ENG_EV_ACK) > 1)
+        count_kind(out, ENG_EV_LOCKOUT) > 1 || count_kind(out, ENG_EV_ACK) > 1 ||
+        count_kind(out, ENG_EV_ACK_SAVED) > 1)
         return "more than one critical event of the same kind";
 
     if (out->request != ENG_REQ_START)
@@ -610,9 +612,10 @@ void eng_acknowledge(struct eng *e, uint64_t now_ns, struct eng_out *out)
     eng_restore_done(e, out); /* acknowledging what the log says, not a blank engine */
     if (e->params_ok && e->phase == ENG_LOCKOUT) {
         /* Step 1 only: ask the hub to save the ACK. Still locked out (decide() keeps asking for
-         * STOP) until eng_ack_saved(). */
+         * STOP) until eng_ack_committed(). A new ACK restarts the sequence. */
         eng_out_push(out, ENG_EV_ACK, (int32_t)e->lock_reason, true);
         e->ack_pending = true;
+        e->ack_saved_pending = false;
     }
     eng_enforce_output(e, out);
 }
@@ -622,7 +625,21 @@ void eng_ack_saved(struct eng *e, uint64_t now_ns, struct eng_out *out)
     engi_out_reset(out);
     note_time(e, now_ns);
     if (e->params_ok && e->phase == ENG_LOCKOUT && e->ack_pending) {
+        /* Step 2: the ACK is on disk. Ask the hub to save the proof of that. Still locked out. */
         e->ack_pending = false;
+        eng_out_push(out, ENG_EV_ACK_SAVED, (int32_t)e->lock_reason, true);
+        e->ack_saved_pending = true;
+    }
+    eng_enforce_output(e, out);
+}
+
+void eng_ack_committed(struct eng *e, uint64_t now_ns, struct eng_out *out)
+{
+    engi_out_reset(out);
+    note_time(e, now_ns);
+    if (e->params_ok && e->phase == ENG_LOCKOUT && e->ack_saved_pending) {
+        /* Step 3: ACK_SAVED is on disk too. Only now is the fault cleared. */
+        e->ack_saved_pending = false;
         e->lock_reason = ENG_LOCK_NONE;
         e->inconclusive_run = 0;
         end_watering(e);

@@ -44,4 +44,15 @@ int water_tick(struct water *w);
 /* On the way out, before store_close: pump OFF, and the engine told about it. */
 int water_close(struct water *w);
 
+/* A person acknowledged the lockout `reason` (docs/engine-hub-integration.md §5). If the engine is
+ * not locked out, or is locked out for a different reason, nothing happens (logged; returns 0).
+ * Otherwise, each step only after the previous record was appended with STORE_DURABLE (write and
+ * fdatasync both succeeded): eng_acknowledge (ACK), eng_ack_saved (ACK_SAVED, the proof that the
+ * ACK was confirmed durable), eng_ack_committed (clears the fault). If a save fails, returns that
+ * error with the engine still locked out (the hub exits, as for any other failed save). Replay
+ * clears the lockout only for the ACK + ACK_SAVED pair, so an ACK whose fdatasync failed never
+ * clears it after a restart, even if its bytes are read back (engine.h, eng_ack_saved).
+ * Returns 0 or EXIT_SYSERR. */
+int water_ack(struct water *w, enum eng_lock reason);
+
 #endif
