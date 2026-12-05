@@ -191,14 +191,17 @@ static void steps(int n)
 
 static bool locked(enum eng_lock why) { return eng_phase(&E) == ENG_LOCKOUT && eng_lock_reason(&E) == why; }
 
-/* What the hub does: ask, save the ACK (handle() appends it to LOG), then confirm the save. */
+/* What the hub does: ask, save the ACK (handle() appends it to LOG), confirm that save (which
+ * emits ACK_SAVED), save that, and confirm it. */
 static struct eng_out ack_and_save(void)
 {
-    struct eng_out o, s;
+    struct eng_out o, s, c;
     eng_acknowledge(&E, T, &o);
     handle(&o);
     eng_ack_saved(&E, T, &s);
     handle(&s);
+    eng_ack_committed(&E, T, &c);
+    handle(&c);
     return o;
 }
 
@@ -472,7 +475,45 @@ static void test_ack_saved_without_ack_does_nothing(void)
     struct eng_out o;
     eng_ack_saved(&E, T, &o); /* no eng_acknowledge first */
     handle(&o);
+    CHECK(o.n_events == 0 && locked(ENG_LOCK_PUMP_NO_FLOW));
+    eng_ack_committed(&E, T, &o); /* nor eng_ack_saved */
+    handle(&o);
+    CHECK(o.n_events == 0 && locked(ENG_LOCK_PUMP_NO_FLOW));
+    eng_acknowledge(&E, T, &o);
+    handle(&o);
+    eng_ack_committed(&E, T, &o); /* ACK saved, but step 2 skipped */
+    handle(&o);
     CHECK(locked(ENG_LOCK_PUMP_NO_FLOW));
+}
+
+/* Live: the fault clears only after BOTH records were saved. If the ACK_SAVED's own save fails,
+ * still locked; after a restart it depends on whether ACK_SAVED is in the log: without it,
+ * locked; with it (written, though its fdatasync reported failure), cleared, which is accepted
+ * because ACK_SAVED is only ever written after the ACK was confirmed durable. */
+static void test_ack_clears_only_after_ack_saved_is_saved(void)
+{
+    boot(0, false);
+    run_diagnoses(1, noflow_shape, TWO_HOURS);
+    struct eng_out o;
+    eng_acknowledge(&E, T, &o);
+    handle(&o);
+    eng_ack_saved(&E, T, &o);
+    CHECK(o.n_events == 1 && o.ev[0].kind == ENG_EV_ACK_SAVED && o.ev[0].durable &&
+          o.ev[0].value == ENG_LOCK_PUMP_NO_FLOW);
+    handle(&o);
+    CHECK(locked(ENG_LOCK_PUMP_NO_FLOW) && o.request == ENG_REQ_STOP); /* not yet */
+    int n = nlog;
+
+    /* The ACK_SAVED save failed and it never reached the file: still locked after a restart. */
+    nlog = n - 1;
+    CHECK(LOG[nlog].kind == ENG_EV_ACK_SAVED);
+    boot(T + 10 * SEC, true);
+    CHECK(locked(ENG_LOCK_PUMP_NO_FLOW));
+
+    /* The ACK_SAVED save "failed" but the record was read back after the restart: cleared. */
+    nlog = n;
+    boot(T + 10 * SEC, true);
+    CHECK(eng_phase(&E) != ENG_LOCKOUT);
 }
 
 /* ================================================================ several attempts in the log */
@@ -493,7 +534,9 @@ static struct eng_out restore_from(const struct logrec *recs, int n)
 #define INTENT(h) {(uint64_t)(h) * HOUR, ENG_EV_WATER_INTENT, 20000, true}
 #define DIAG(h, d) {(uint64_t)(h) * HOUR + 3 * MIN, ENG_EV_DIAG, (d), true}
 #define LOCK(h, r) {(uint64_t)(h) * HOUR + 3 * MIN, ENG_EV_LOCKOUT, (r), true}
-#define ACK(h) {(uint64_t)(h) * HOUR + 30 * MIN, ENG_EV_ACK, 0, true}
+#define ACK(h, r) {(uint64_t)(h) * HOUR + 30 * MIN, ENG_EV_ACK, (r), true}
+#define ACKS(h, r) {(uint64_t)(h) * HOUR + 30 * MIN, ENG_EV_ACK_SAVED, (r), true}
+#define NONE(h) {(uint64_t)(h) * HOUR + 30 * MIN, ENG_EV_NONE, 0, false}
 
 static void test_restore_several_attempts(void)
 {
@@ -514,8 +557,9 @@ static void test_restore_several_attempts(void)
     CHECK(locked(ENG_LOCK_UNFINISHED_WATERING));
 
     /* Unfinished, then locked, acknowledged, and a good watering after: not locked. */
-    struct logrec acked[] = {INTENT(1), LOCK(2, ENG_LOCK_UNFINISHED_WATERING), ACK(2), INTENT(4), DIAG(4, ENG_DIAG_OK)};
-    restore_from(acked, 5);
+    struct logrec acked[] = {INTENT(1), LOCK(2, ENG_LOCK_UNFINISHED_WATERING), ACK(2, ENG_LOCK_UNFINISHED_WATERING),
+                             ACKS(2, ENG_LOCK_UNFINISHED_WATERING), INTENT(4), DIAG(4, ENG_DIAG_OK)};
+    restore_from(acked, 6);
     CHECK(eng_phase(&E) != ENG_LOCKOUT);
 
     /* A watering that ended in a lockout (no DIAG) is closed by the LOCKOUT. */
@@ -529,9 +573,51 @@ static void test_restore_several_attempts(void)
     CHECK(locked(ENG_LOCK_ACTUATOR));
 
     /* A fault before an ACK, a new unfinished one after it: the new reason. */
-    struct logrec after_ack[] = {INTENT(1), DIAG(1, ENG_DIAG_PUMP_NO_FLOW), ACK(2), INTENT(4)};
-    restore_from(after_ack, 4);
+    struct logrec after_ack[] = {INTENT(1), DIAG(1, ENG_DIAG_PUMP_NO_FLOW), ACK(2, ENG_LOCK_PUMP_NO_FLOW),
+                                 ACKS(2, ENG_LOCK_PUMP_NO_FLOW), INTENT(4)};
+    restore_from(after_ack, 5);
     CHECK(locked(ENG_LOCK_UNFINISHED_WATERING));
+}
+
+/* Replay clears a lockout only for an ACK of its reason IMMEDIATELY followed by an ACK_SAVED of the
+ * same reason. Everything else leaves it locked. */
+static void test_restore_ack_needs_its_ack_saved(void)
+{
+    enum { NF = ENG_LOCK_PUMP_NO_FLOW, LK = ENG_LOCK_LEAK_OR_PROBE_OUT };
+    static const struct {
+        const char *what;
+        struct logrec tail[3];
+        int n;
+        bool clears;
+    } cases[] = {
+        {"ACK alone (its fdatasync may have failed)", {ACK(2, NF)}, 1, false},
+        {"ACK_SAVED alone", {ACKS(2, NF)}, 1, false},
+        {"ACK, another record, ACK_SAVED", {ACK(2, NF), NONE(2), ACKS(2, NF)}, 3, false},
+        {"ACK_SAVED before the ACK", {ACKS(2, NF), ACK(2, NF)}, 2, false},
+        {"pair for another reason", {ACK(2, LK), ACKS(2, LK)}, 2, false},
+        {"ACK and ACK_SAVED reasons differ", {ACK(2, NF), ACKS(2, LK)}, 2, false},
+        {"ACK of 0 (NONE)", {ACK(2, 0), ACKS(2, 0)}, 2, false},
+        {"the pair", {ACK(2, NF), ACKS(2, NF)}, 2, true},
+        {"an unconfirmed ACK, then a confirmed pair", {ACK(2, NF), ACK(2, NF), ACKS(2, NF)}, 3, true},
+    };
+    for (size_t c = 0; c < sizeof cases / sizeof cases[0]; c++) {
+        struct logrec recs[2 + 3] = {INTENT(1), DIAG(1, ENG_DIAG_PUMP_NO_FLOW)};
+        for (int i = 0; i < cases[c].n; i++)
+            recs[2 + i] = cases[c].tail[i];
+        restore_from(recs, 2 + cases[c].n);
+        bool cleared = eng_phase(&E) != ENG_LOCKOUT;
+        CHECK(cleared == cases[c].clears);
+        if (cleared != cases[c].clears)
+            fprintf(stderr, "    case: %s\n", cases[c].what);
+        if (!cases[c].clears)
+            CHECK(locked(ENG_LOCK_PUMP_NO_FLOW));
+    }
+
+    /* A confirmed pair resets the INCONCLUSIVE run; an unconfirmed ACK does not. */
+    struct logrec inc[] = {INTENT(1), DIAG(1, ENG_DIAG_INCONCLUSIVE), INTENT(2), DIAG(2, ENG_DIAG_INCONCLUSIVE),
+                           INTENT(3), DIAG(3, ENG_DIAG_INCONCLUSIVE), ACK(3, ENG_LOCK_TOO_MANY_INCONCLUSIVE)};
+    restore_from(inc, 7);
+    CHECK(locked(ENG_LOCK_TOO_MANY_INCONCLUSIVE) && E.inconclusive_run == 3);
 }
 
 static void test_ack_when_not_locked_does_nothing(void)
@@ -591,6 +677,8 @@ int main(void)
     RUN(test_ack_resets_inconclusive_run);
     RUN(test_ack_does_nothing_until_saved);
     RUN(test_ack_saved_without_ack_does_nothing);
+    RUN(test_ack_clears_only_after_ack_saved_is_saved);
+    RUN(test_restore_ack_needs_its_ack_saved);
     RUN(test_restore_several_attempts);
     RUN(test_ack_when_not_locked_does_nothing);
     RUN(test_restart_after_good_watering);
