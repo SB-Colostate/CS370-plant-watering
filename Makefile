@@ -33,9 +33,9 @@ TESTS   = $(BIN)/test_smoke $(BIN)/test_record $(BIN)/test_store $(BIN)/test_par
           $(BIN)/test_engine $(BIN)/test_filters $(BIN)/test_blocks $(BIN)/test_watering \
           $(BIN)/test_pump $(BIN)/test_verify $(BIN)/test_recovery $(BIN)/test_pumpctl \
           $(BIN)/test_pump_engine $(BIN)/test_pumpmsg $(BIN)/test_water_ack
-HELPERS = $(BIN)/mklog $(BIN)/mkevents $(BIN)/fakeuno $(BIN)/pumpcli
+HELPERS = $(BIN)/mklog $(BIN)/mkevents $(BIN)/fakeuno $(BIN)/pumpcli $(BIN)/hubmsg $(BIN)/fakehub
 SCRIPTS = tests/it_plantctl.sh tests/it_pipeline.sh tests/it_plantctl_events.sh tests/it_engine.sh \
-          tests/it_pumpd.sh
+          tests/it_pumpd.sh tests/it_plantctl_ack.sh
 
 .PHONY: all test asan clean
 
@@ -57,6 +57,8 @@ $(BIN)/test_store:  $(OBJ)/tests/test_store.o $(STORE_OBJS)
 $(BIN)/mklog:       $(OBJ)/tests/mklog.o $(STORE_OBJS)
 $(BIN)/mkevents:    $(OBJ)/tests/mkevents.o $(STORE_OBJS)
 $(BIN)/fakeuno:     $(OBJ)/tests/fakeuno.o
+$(BIN)/hubmsg:      $(OBJ)/tests/hubmsg.o
+$(BIN)/fakehub:     $(OBJ)/tests/fakehub.o $(STORE_OBJS)
 $(BIN)/plantctl:    $(OBJ)/src/plantctl/plantctl.o $(STORE_OBJS) $(COMMON_OBJS) $(ENGINE_OBJS)
 $(BIN)/sampler:     $(OBJ)/src/sampler/sampler.o $(OBJ)/src/sampler/parse.o $(COMMON_OBJS)
 $(BIN)/hub:         $(OBJ)/src/hub/hub.o $(OBJ)/src/hub/water.o $(OBJ)/src/actuator/pump_simfile.o \

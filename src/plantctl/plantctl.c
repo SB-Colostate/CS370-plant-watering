@@ -1,14 +1,19 @@
-/* plantctl: read-only view of the log. Never opens anything for writing (I7). */
+/* plantctl: read-only view of the log. Never opens anything for writing (I7). `plantctl ack` only
+ * sends one datagram to the hub, which decides and does the logging. */
 #include <errno.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include "analysis/engine.h" /* names of the watering engine's codes, for display only */
+#include "common/config.h"
 #include "common/exitcodes.h"
+#include "common/msg.h"
 #include "common/paths.h"
 #include "store/store.h"
 
@@ -16,7 +21,12 @@ static void usage(void)
 {
     fprintf(stderr,
             "usage: plantctl [-d datadir] status\n"
-            "       plantctl [-d datadir] tail [N]   (default N=20)\n");
+            "       plantctl [-d datadir] tail [N]   (default N=20)\n"
+            "       plantctl [-d datadir] [-w ms] ack REASON\n"
+            "           acknowledge the active lockout REASON (name or number); waits up to ms\n"
+            "           (default 5000) for the hub to log it. Exit 0 acknowledged, 5 no active\n"
+            "           lockout, 6 a different lockout is active, 7 hub not running/unreachable\n"
+            "           or stopped, 8 no confirmation in time (still locked out)\n");
 }
 
 static const char *event_name(unsigned kind)
@@ -281,6 +291,219 @@ static int engine_status(const struct store_reader *rd, int hub_running)
     return 0;
 }
 
+/* ---------------------------------------------------------------- plantctl ack */
+
+/* Exit codes of `plantctl ack` (besides EXIT_USAGE and EXIT_SYSERR). */
+enum {
+    ACK_EXIT_NO_LOCKOUT = 5, /* no lockout is active: nothing sent */
+    ACK_EXIT_MISMATCH = 6,   /* the active lockout has another reason: nothing sent */
+    ACK_EXIT_NO_HUB = 7,     /* no hub running, could not send, or the hub stopped before confirming */
+    ACK_EXIT_TIMEOUT = 8,    /* the hub did not log this acknowledgement in time: still locked out */
+};
+
+/* The lockout a hub would resume (or, with a hub running, is in), from the log only: the same
+ * replay as engine_status. *why = ENG_LOCK_NONE if there is none. Returns 0 or a read error. */
+static int replay_lock(const struct store_reader *rd, int hub_running, enum eng_lock *why)
+{
+    struct eng_params p;
+    struct eng e;
+    eng_params_default(&p);
+    if (eng_init(&e, &p, mono_now()) != 0) {
+        fprintf(stderr, "plantctl: engine params invalid: %s\n", eng_params_check(&p));
+        return EXIT_USAGE;
+    }
+    for (uint32_t i = 0; i < rd->count; i++) {
+        struct record r;
+        int rc = store_reader_get(rd, i, &r);
+        if (rc != 0) {
+            fprintf(stderr, "plantctl: record %u unreadable (rc=%d)\n", i, rc);
+            return rc;
+        }
+        enum eng_event_kind k = eng_kind_of(&r);
+        eng_restore_event(&e, k, k == ENG_EV_NONE ? 0 : r.value, r.mono_ns);
+    }
+    struct eng_out out;
+    eng_restore_done(&e, &out);
+    int derived = 0;
+    for (unsigned i = 0; i < out.n_events; i++)
+        if (out.ev[i].kind == ENG_EV_LOCKOUT)
+            derived = 1;
+    *why = eng_phase(&e) == ENG_LOCKOUT ? eng_lock_reason(&e) : ENG_LOCK_NONE;
+    /* With a hub running, an intent without a result is the watering going on now (as status). */
+    if (derived && *why == ENG_LOCK_UNFINISHED_WATERING && hub_running == 1)
+        *why = ENG_LOCK_NONE;
+    return 0;
+}
+
+/* Opens the log, replays it: *hub = store_locked(dir), *why as replay_lock, *count = records. */
+static int read_lock(const char *dir, int *hub, enum eng_lock *why, uint32_t *count)
+{
+    *hub = store_locked(dir);
+    struct store_reader rd;
+    int rc = store_reader_open(&rd, dir);
+    if (rc != 0)
+        return rc;
+    rc = replay_lock(&rd, *hub, why);
+    *count = rd.count;
+    store_reader_close(&rd);
+    return rc;
+}
+
+static int is_event(const struct record *r, unsigned kind, enum eng_lock reason)
+{
+    return (r->flags & REC_F_EVENT) && r->sensor_id == SENSOR_SYSTEM &&
+           REC_EVENT_KIND(r->flags) == kind && r->value == (int32_t)reason;
+}
+
+/* Looks for a NEW pair: an ACK of `reason` at record index >= from, immediately followed by its
+ * ACK_SAVED (the only sequence the hub's replay accepts). Records before `from` were in the log
+ * before the request was sent, so an older pair never counts. *found = 1 (*ack_seq = the ACK's
+ * seq) or 0; *saw_ack = an ACK of `reason` at >= from was seen. Returns 0 or a read error. */
+static int find_new_pair(const char *dir, uint32_t from, enum eng_lock reason, int *found,
+                         uint32_t *ack_seq, int *saw_ack)
+{
+    struct store_reader rd;
+    int rc = store_reader_open(&rd, dir);
+    if (rc != 0)
+        return rc;
+    int prev_ack = 0;
+    *found = 0;
+    for (uint32_t i = from; i < rd.count && !*found; i++) {
+        struct record r;
+        if ((rc = store_reader_get(&rd, i, &r)) != 0)
+            break;
+        if (prev_ack && is_event(&r, REC_EV_ACK_SAVED, reason))
+            *found = 1, *ack_seq = r.seq - 1;
+        prev_ack = is_event(&r, REC_EV_ACK, reason);
+        if (prev_ack)
+            *saw_ack = 1;
+    }
+    store_reader_close(&rd);
+    return rc;
+}
+
+/* One MSG_ACK datagram to the hub's socket. Returns 0 or an errno value. */
+static int send_ack(const char *dir, enum eng_lock reason)
+{
+    struct sockaddr_un a = {.sun_family = AF_UNIX};
+    int n = snprintf(a.sun_path, sizeof a.sun_path, "%s/%s", dir, CFG_SOCK_FILE);
+    if (n < 0 || (size_t)n >= sizeof a.sun_path)
+        return ENAMETOOLONG;
+    struct plant_msg m = {
+        .magic = MSG_MAGIC,
+        .version = MSG_VERSION,
+        .type = MSG_ACK,
+        .sampler_pid = (uint32_t)getpid(),
+        .sensor_id = SENSOR_SYSTEM,
+        .mono_ns = mono_now(),
+        .value = (int32_t)reason,
+    };
+    int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return errno;
+    int err = 0;
+    if (sendto(fd, &m, sizeof m, MSG_DONTWAIT, (struct sockaddr *)&a, sizeof a) != (ssize_t)sizeof m)
+        err = errno ? errno : EIO;
+    close(fd);
+    return err;
+}
+
+static int parse_lock(const char *s, enum eng_lock *out)
+{
+    for (int l = ENG_LOCK_PUMP_NO_FLOW; l <= ENG_LOCK_TOO_MANY_INCONCLUSIVE; l++)
+        if (strcmp(s, eng_lock_name((enum eng_lock)l)) == 0) {
+            *out = (enum eng_lock)l;
+            return 0;
+        }
+    char *end;
+    errno = 0;
+    long v = strtol(s, &end, 10);
+    if (errno || end == s || *end || v < ENG_LOCK_PUMP_NO_FLOW || v > ENG_LOCK_TOO_MANY_INCONCLUSIVE)
+        return -1;
+    *out = (enum eng_lock)v;
+    return 0;
+}
+
+static void sleep_ms(long ms)
+{
+    struct timespec ts = {.tv_sec = ms / 1000, .tv_nsec = (ms % 1000) * 1000000L};
+    while (nanosleep(&ts, &ts) < 0 && errno == EINTR) {
+    }
+}
+
+/* plantctl ack REASON: asks the hub to acknowledge the active lockout REASON and waits for the
+ * hub to log it. plantctl's own check of the log only avoids pointless requests; the hub decides
+ * (water_ack: it applies only if the hub is locked out for REASON when the message arrives). The
+ * only success is a NEW ACK + ACK_SAVED pair for REASON in the log. */
+static int cmd_ack(const char *dir, enum eng_lock reason, long wait_ms)
+{
+    int hub;
+    enum eng_lock why;
+    uint32_t from;
+    int rc = read_lock(dir, &hub, &why, &from);
+    if (rc != 0)
+        return rc;
+    if (why == ENG_LOCK_NONE) {
+        printf("plantctl: no active lockout: nothing to acknowledge (nothing sent)\n");
+        return ACK_EXIT_NO_LOCKOUT;
+    }
+    if (why != reason) {
+        printf("plantctl: the active lockout is %s, not %s: nothing sent\n", eng_lock_name(why),
+               eng_lock_name(reason));
+        return ACK_EXIT_MISMATCH;
+    }
+    if (hub != 1) {
+        printf("plantctl: no hub is running (LOCK not held): nothing sent; still locked out (%s)\n",
+               eng_lock_name(why));
+        return ACK_EXIT_NO_HUB;
+    }
+    int err = send_ack(dir, reason);
+    if (err != 0) {
+        printf("plantctl: cannot reach the hub at %s/%s: %s; still locked out (%s)\n", dir,
+               CFG_SOCK_FILE, strerror(err), eng_lock_name(why));
+        return ACK_EXIT_NO_HUB;
+    }
+
+    uint32_t ack_seq = 0;
+    int saw_ack = 0;
+    for (long waited = 0;; waited += 50) {
+        int alive = store_locked(dir) == 1; /* before the search, so a pair saved just before the
+                                               hub stopped is still found below */
+        int found;
+        if ((rc = find_new_pair(dir, from, reason, &found, &ack_seq, &saw_ack)) != 0)
+            return rc;
+        if (found) {
+            printf("plantctl: %s acknowledged: ACK (seq %u) and ACK_SAVED (seq %u) saved; lockout "
+                   "cleared\n", eng_lock_name(reason), ack_seq, ack_seq + 1);
+            return EXIT_OK;
+        }
+        if (!alive) {
+            printf("plantctl: the hub stopped before confirming%s; still locked out (%s)\n",
+                   saw_ack ? " (an ACK was logged without its ACK_SAVED)" : "", eng_lock_name(reason));
+            return ACK_EXIT_NO_HUB;
+        }
+        if (waited >= wait_ms)
+            break;
+        sleep_ms(50);
+    }
+
+    /* No confirmation: say what the log shows now (the hub may have rejected or ignored it). */
+    if ((rc = read_lock(dir, &hub, &why, &from)) != 0)
+        return rc;
+    if (why == ENG_LOCK_NONE) {
+        printf("plantctl: no confirmation for this request, and no lockout is active now\n");
+        return ACK_EXIT_NO_LOCKOUT;
+    }
+    if (why != reason) {
+        printf("plantctl: no confirmation; the active lockout is now %s\n", eng_lock_name(why));
+        return ACK_EXIT_MISMATCH;
+    }
+    printf("plantctl: the hub did not confirm within %ld ms%s; still locked out (%s); see the "
+           "hub's log\n", wait_ms, saw_ack ? " (an ACK was logged without its ACK_SAVED)" : "",
+           eng_lock_name(reason));
+    return ACK_EXIT_TIMEOUT;
+}
+
 static int cmd_status(const struct store_reader *rd, const char *dir)
 {
     int locked = store_locked(dir);
@@ -354,9 +577,20 @@ int main(int argc, char **argv)
     char dir[PATH_MAX];
     const char *dirarg = NULL;
     int opt;
-    while ((opt = getopt(argc, argv, "d:h")) != -1) {
+    long wait_ms = 5000;
+    while ((opt = getopt(argc, argv, "d:hw:")) != -1) {
         switch (opt) {
         case 'd': dirarg = optarg; break;
+        case 'w': {
+            char *end;
+            errno = 0;
+            wait_ms = strtol(optarg, &end, 10);
+            if (errno || end == optarg || *end || wait_ms < 0 || wait_ms > 600000) {
+                fprintf(stderr, "plantctl: bad -w '%s' (0..600000 ms)\n", optarg);
+                return EXIT_USAGE;
+            }
+            break;
+        }
         default: usage(); return EXIT_USAGE;
         }
     }
@@ -375,6 +609,16 @@ int main(int argc, char **argv)
     }
 
     const char *cmd = argv[optind];
+    if (strcmp(cmd, "ack") == 0) {
+        enum eng_lock reason;
+        if (optind + 2 != argc || parse_lock(argv[optind + 1], &reason) != 0) {
+            if (optind + 1 < argc)
+                fprintf(stderr, "plantctl: unknown lockout reason '%s'\n", argv[optind + 1]);
+            usage();
+            return EXIT_USAGE;
+        }
+        return cmd_ack(dir, reason, wait_ms);
+    }
     long n = 20;
     if (strcmp(cmd, "tail") == 0 && optind + 1 < argc) {
         char *end;
