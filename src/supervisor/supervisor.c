@@ -339,7 +339,15 @@ static void start_due(int64_t now)
             continue;
         c->restart_at_ms = 0;
         c->restarts++;
-        spawn(c);
+        if (spawn(c) < 0) {
+            /* pipe or fork failed (logged by spawn): same as an exit at once, so back off and
+             * try again; the supervisor keeps running. A failed execv needs nothing here: the
+             * child exits 127 and is reaped like any other exit. */
+            uint32_t delay = backoff_next(&c->bo, 0);
+            sup_log("%s: restart #%u could not be started; restart #%u in %u ms", c->name,
+                    c->restarts, c->restarts + 1, delay);
+            c->restart_at_ms = now + delay;
+        }
     }
 }
 
