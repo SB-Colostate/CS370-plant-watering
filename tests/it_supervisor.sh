@@ -1,0 +1,64 @@
+#!/bin/sh
+# supervisor skeleton: start, stop and logging, with pumpd's SIMULATED relay (no hardware).
+#  1. pumpd and hub start under the supervisor and stay up
+#  2. every line on the supervisor's stderr is "<YYYY-MM-DDTHH:MM:SS.mmm> [name] ...", and the
+#     children's own lines come through
+#  3. no supervisor fd leaks into the children (nothing but their own files above fd 2)
+#  4. SIGTERM: pumpd and hub stop on their own (exit 0, not SIGKILL), no child is left, the
+#     supervisor exits 0 within CFG_STOP_GRACE_MS (3000) + 2 s, the relay file reads OFF
+# Every wait is bounded, so a broken supervisor fails the test instead of hanging it.
+set -eu
+BIN=${BIN:?BIN not set}
+RUNNER=${RUNNER:-}
+root=$(mktemp -d "${TMPDIR:-/tmp}/plant-sup-XXXXXX")
+d="$root/d"; mkdir -p "$d"
+log="$root/supervisor.err"
+sup=""; kids=""
+cleanup() { for p in $sup $kids; do kill -9 "$p" 2>/dev/null || true; done; rm -rf "$root"; }
+trap cleanup EXIT
+fail() { echo "FAIL: $*"; echo "--- $log"; tail -n 30 "$log"; exit 1; }
+wait_until() { n=$(( $1 * 20 )); shift; while ! eval "$1"; do n=$((n - 1)); [ $n -gt 0 ] || return 1; sleep 0.05; done; }
+alive() { kill -0 "$1" 2>/dev/null; }
+# pid of a child, from the supervisor's "started NAME pid N" line
+child_pid() { sed -n "s/.*\[supervisor\] started $1 pid \([0-9]*\)\$/\1/p" "$log" | tail -n 1; }
+
+$RUNNER "$BIN/supervisor" -d "$d" --sim 2>"$log" &
+sup=$!
+wait_until 10 '[ -S "$d/pumpd.sock" ] && [ -S "$d/hub.sock" ]' || fail "pumpd and hub did not start"
+pp=$(child_pid pumpd); hp=$(child_pid hub); sp=$(child_pid sampler)
+kids="$pp $hp $sp"
+[ -n "$pp" ] && [ -n "$hp" ] && [ -n "$sp" ] || fail "missing 'started NAME pid N' lines"
+sleep 0.5
+alive "$pp" || fail "pumpd (pid $pp) is not running"
+alive "$hp" || fail "hub (pid $hp) is not running"
+alive "$sup" || fail "supervisor is not running"
+echo "1. pumpd and hub running under the supervisor: PASS"
+
+stamp='[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}'
+bad=$(grep -Evc "^$stamp \[(supervisor|pumpd|hub|sampler)\] " "$log" || true)
+[ "$bad" -eq 0 ] || fail "$bad line(s) without the '<time> [name] ' prefix"
+grep -Eq "^$stamp \[pumpd\] pumpd: pid $pp," "$log" || fail "pumpd's own stderr not relayed"
+grep -Eq "^$stamp \[hub\] hub: log " "$log" || fail "hub's own stderr not relayed"
+echo "2. every line has the timestamp and name prefix, children's lines relayed: PASS"
+
+for p in "$pp" "$hp"; do
+    for f in /proc/"$p"/fd/*; do
+        n=${f##*/}
+        [ "$n" -gt 2 ] || continue
+        t=$(readlink "$f" 2>/dev/null || true)
+        case $t in pipe:* | *signalfd*) fail "pid $p holds fd $n -> $t (leaked from the supervisor)" ;; esac
+    done
+done
+echo "3. no supervisor fds leaked into pumpd or hub: PASS"
+
+kill -TERM "$sup"
+wait_until 5 '! alive "$sup"' || fail "supervisor still running 5 s after SIGTERM"
+rc=0; wait "$sup" || rc=$?
+[ "$rc" -eq 0 ] || fail "supervisor exited $rc after SIGTERM"
+for p in $kids; do alive "$p" && fail "child pid $p still running after the supervisor exited"; done
+grep -q "\[supervisor\] pumpd (pid $pp) exited 0 (EXIT_OK)" "$log" || fail "pumpd did not exit 0 on SIGTERM"
+grep -q "\[supervisor\] hub (pid $hp) exited 0 (EXIT_OK)" "$log" || fail "hub did not exit 0 on SIGTERM"
+grep -Eq "still running: SIGKILL|killed by signal" "$log" && fail "a child had to be killed"
+[ "$(cat "$d/pump.sim")" = "0" ] || fail "relay file not OFF: $(cat "$d/pump.sim")"
+echo "4. SIGTERM: children stopped cleanly, supervisor exit 0, relay OFF: PASS"
+echo "it_supervisor: PASS"
