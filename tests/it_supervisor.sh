@@ -497,7 +497,9 @@ log="$root/supervisor12.err"
 soak="$d12/plant.log"
 $RUNNER "$BIN/supervisor" -t -d "$d12" --sim --web-port $((wbase + 12)) 2>"$log" &
 sup=$!; sups="$sups $sup"
-statuses() { grep -c "kind=status name=$1 " "$soak" 2>/dev/null || true; }
+# status lines for $1; 0 while plant.log doesn't exist yet (grep -c prints nothing then). The
+# "|| true": under set -e, grep's exit 1 for no match would end the subshell before the echo.
+statuses() { n=$(grep -c "kind=status name=$1 " "$soak" 2>/dev/null) || true; echo "${n:-0}"; }
 wait_until 10 '[ "$(statuses supervisor)" -ge 3 ] && [ "$(statuses hub)" -ge 3 ]' || fail "soak run: fewer than 3 status rounds in plant.log"
 first=$(head -n 1 "$soak")
 case $first in
@@ -551,7 +553,8 @@ d14="$root/plant data" # not created yet (like ~/plant-data on a fresh Pi)
 log="$root/supervisor14.err"
 $RUNNER "$BIN/supervisor" -t -d "$d14" --sim --web-port $((wbase + 14)) 2>"$log" &
 sup=$!; sups="$sups $sup"
-wait_until 10 '[ "$(grep -c "kind=status name=supervisor " "$d14/plant.log" 2>/dev/null || true)" -ge 1 ]' ||
+soak="$d14/plant.log"
+wait_until 10 '[ "$(statuses supervisor)" -ge 1 ]' ||
     fail "new data dir: no status line in plant.log"
 head -n 1 "$d14/plant.log" | grep -q " kind=start pid=$sup " || fail "new data dir: plant.log doesn't start with the start line"
 grep -Eq "soak log .*(mkdir|open|write) failed" "$log" && fail "new data dir: $(grep 'soak log' "$log")"
@@ -568,7 +571,7 @@ wport=$((wbase + 15))
 $RUNNER "$BIN/supervisor" -t -d "$d15" --sim --web-port $wport 2>"$log" &
 sup=$!; sups="$sups $sup"
 # status lines of a running hub (0 while plant.log doesn't exist yet)
-hub_up() { n=$(grep -c "kind=status name=hub pid=[1-9]" "$soak" 2>/dev/null); echo "${n:-0}"; }
+hub_up() { n=$(grep -c "kind=status name=hub pid=[1-9]" "$soak" 2>/dev/null) || true; echo "${n:-0}"; }
 wait_until 10 '[ "$(statuses plantweb)" -ge 2 ] && [ "$(hub_up)" -ge 2 ]' ||
     fail "plantweb run: fewer than 2 status lines for plantweb and the hub"
 w1=$(child_pid plantweb); kids="$kids $w1 $(child_pid pumpd) $(child_pid hub)"
