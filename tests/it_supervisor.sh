@@ -4,7 +4,10 @@
 #  2. every line on the supervisor's stderr is "<YYYY-MM-DDTHH:MM:SS.mmm> [name] ...", and the
 #     children's own lines come through
 #  3. no supervisor fd leaks into the children (nothing but their own files above fd 2)
-#  4. SIGTERM: pumpd and hub stop on their own (exit 0, not SIGKILL), no child is left, the
+#  4. a child that exits is logged: with no Uno attached the sampler exits 3; its own error line
+#     comes first, then "[supervisor] sampler (pid N) exited 3 (EXIT_DEVICE)". If a Uno is
+#     attached the sampler keeps running and this is reported as SKIP, not PASS.
+#  5. SIGTERM: pumpd and hub stop on their own (exit 0, not SIGKILL), no child is left, the
 #     supervisor exits 0 within CFG_STOP_GRACE_MS (3000) + 2 s, the relay file reads OFF
 # Every wait is bounded, so a broken supervisor fails the test instead of hanging it.
 set -eu
@@ -51,6 +54,20 @@ for p in "$pp" "$hp"; do
 done
 echo "3. no supervisor fds leaked into pumpd or hub: PASS"
 
+if wait_until 5 'grep -q "\[supervisor\] sampler (pid $sp) exited" "$log"'; then
+    grep -q "\[supervisor\] sampler (pid $sp) exited 3 (EXIT_DEVICE)" "$log" ||
+        fail "sampler exit not logged as 'exited 3 (EXIT_DEVICE)'"
+    own=$(grep -n '\[sampler\] sampler: open ' "$log" | head -n 1 | cut -d: -f1)
+    ex=$(grep -n "\[supervisor\] sampler (pid $sp) exited" "$log" | head -n 1 | cut -d: -f1)
+    [ -n "$own" ] && [ "$own" -lt "$ex" ] || fail "sampler's own error line missing, or after its exit line"
+    alive "$sup" && alive "$pp" && alive "$hp" || fail "the sampler exiting stopped something else"
+    echo "4. sampler (no Uno) exit logged after its own error line, others still up: PASS"
+elif alive "$sp"; then
+    echo "4. sampler still running (a Uno attached?): child exit logging NOT checked: SKIP"
+else
+    fail "sampler (pid $sp) is gone but the supervisor didn't log its exit"
+fi
+
 kill -TERM "$sup"
 wait_until 5 '! alive "$sup"' || fail "supervisor still running 5 s after SIGTERM"
 rc=0; wait "$sup" || rc=$?
@@ -60,5 +77,5 @@ grep -q "\[supervisor\] pumpd (pid $pp) exited 0 (EXIT_OK)" "$log" || fail "pump
 grep -q "\[supervisor\] hub (pid $hp) exited 0 (EXIT_OK)" "$log" || fail "hub did not exit 0 on SIGTERM"
 grep -Eq "still running: SIGKILL|killed by signal" "$log" && fail "a child had to be killed"
 [ "$(cat "$d/pump.sim")" = "0" ] || fail "relay file not OFF: $(cat "$d/pump.sim")"
-echo "4. SIGTERM: children stopped cleanly, supervisor exit 0, relay OFF: PASS"
+echo "5. SIGTERM: children stopped cleanly, supervisor exit 0, relay OFF: PASS"
 echo "it_supervisor: PASS"
