@@ -51,6 +51,10 @@
 #     2000 + 1000 ms of the SIGSTOP; the new hub isn't killed. No heartbeat line reaches the
 #     stderr log, and the supervisor never holds more than 2 pipes per child while the sampler
 #     keeps being restarted (a write end left open would add one per start).
+# 17. a sampler that never writes a heartbeat (stand-in) is killed after the 4000 ms startup
+#     timeout ("no heartbeat since it started", N from 4000 to 4500), not after 2000 ms
+# 18. a slow sampler that first beats after 3 s (past the 2000 ms steady timeout, inside the
+#     startup one), then every 0.5 s, is not killed
 # Every wait is bounded, so a broken supervisor fails the test instead of hanging it.
 set -eu
 BIN=${BIN:?BIN not set}
@@ -395,4 +399,45 @@ wait_until 5 '! alive "$sup"' || fail "watchdog run: supervisor still running 5 
 rc=0; wait "$sup" || rc=$?
 [ "$rc" -eq 0 ] || fail "watchdog run: supervisor exited $rc"
 echo "16. SIGSTOPped hub: HUNG after ${silent} ms without a heartbeat, back ${back} ms after the SIGSTOP; no heartbeat in the log; at most $max_pipes pipes held: PASS"
+
+hb_startup=4000 # CFG_TEST_HEARTBEAT_STARTUP_MS (-t)
+bin10="$root/bin10"; mkdir -p "$bin10"
+cp "$BIN/supervisor" "$BIN/pumpd" "$BIN/hub" "$bin10/"
+printf '#!/bin/sh\nexec sleep 1000\n' >"$bin10/sampler"; chmod +x "$bin10/sampler"
+d10="$root/d10"; mkdir -p "$d10"
+log="$root/supervisor10.err"
+$RUNNER "$bin10/supervisor" -t -d "$d10" --sim 2>"$log" &
+sup=$!; sups="$sups $sup"
+wait_until 5 'grep -q "\[supervisor\] started sampler pid" "$log"' || fail "never-beats run: sampler not started"
+s1=$(child_pid sampler); kids="$kids $s1"
+wait_until 7 'grep -q "\[supervisor\] sampler HUNG" "$log"' || fail "a sampler that never beats was not killed"
+hung=$(grep "\[supervisor\] sampler HUNG" "$log" | head -n 1)
+case $hung in *"-> SIGKILL; no heartbeat since it started") ;; *) fail "unexpected HUNG line: $hung" ;; esac
+silent=$(printf '%s\n' "$hung" | sed -n 's/.* HUNG (no heartbeat for \([0-9]*\) ms).*/\1/p')
+[ "$silent" -ge "$hb_startup" ] && [ "$silent" -lt $((hb_startup + 500)) ] ||
+    fail "never-beating sampler killed after $silent ms (expected the $hb_startup ms startup timeout, not $hb_timeout)"
+alive "$s1" && fail "sampler (pid $s1) still running after HUNG"
+grep -Eq "\[supervisor\] (pumpd|hub) HUNG" "$log" && fail "pumpd or hub killed as HUNG in the never-beats run"
+kill -TERM "$sup"
+wait_until 5 '! alive "$sup"' || fail "never-beats run: supervisor still running 5 s after SIGTERM"
+rc=0; wait "$sup" || rc=$?
+[ "$rc" -eq 0 ] || fail "never-beats run: supervisor exited $rc"
+echo "17. sampler that never beats: killed after ${silent} ms (startup timeout $hb_startup, not $hb_timeout): PASS"
+
+printf '#!/bin/sh\nsleep 3\nwhile :; do echo "sampler slow" >&3; sleep 0.5; done\n' >"$bin10/sampler"
+d11="$root/d11"; mkdir -p "$d11"
+log="$root/supervisor11.err"
+$RUNNER "$bin10/supervisor" -t -d "$d11" --sim 2>"$log" &
+sup=$!; sups="$sups $sup"
+wait_until 5 'grep -q "\[supervisor\] started sampler pid" "$log"' || fail "slow-start run: sampler not started"
+s1=$(child_pid sampler); kids="$kids $s1"
+sleep 6.5 # past the startup timeout and three steady timeouts after the first beat
+grep -q "\[supervisor\] sampler HUNG" "$log" && fail "slow sampler (first beat after 3 s) killed as HUNG: $(grep 'sampler HUNG' "$log")"
+alive "$s1" || fail "slow sampler (pid $s1) not running"
+[ "$(child_pid sampler)" = "$s1" ] || fail "slow sampler was restarted"
+kill -TERM "$sup"
+wait_until 5 '! alive "$sup"' || fail "slow-start run: supervisor still running 5 s after SIGTERM"
+rc=0; wait "$sup" || rc=$?
+[ "$rc" -eq 0 ] || fail "slow-start run: supervisor exited $rc"
+echo "18. sampler that first beats after 3 s: not killed (startup timeout $hb_startup ms applies until then): PASS"
 echo "it_supervisor: PASS"
