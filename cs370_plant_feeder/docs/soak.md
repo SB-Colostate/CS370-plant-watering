@@ -148,7 +148,7 @@ If anything in 1-9 didn't look as described, see section 8 before starting the s
 1. Check the starting point and write it down (date, time, the hash from step 1):
    ```
    date; git log -1 --oneline; git status --short
-   df -h ~ | tail -n 1            # free space: the soak log is about 2 MB, plant.plog about 11 MB
+   df -h ~ | tail -n 1            # free space: the soak log is about 2 MB, plant.plog grows about 10 MB in 48 h
    ls -l ~/plant-data/plant.plog  # size before the run
    ```
 2. Start it (it is enabled since the practice run, so it would also start after a reboot):
@@ -189,10 +189,63 @@ Before committing anything from that folder:
 - **Read the files.** The repo is public. Paths in `plant.log` and the journal show your username
   and hostname; remove anything you don't want published.
 - **`plant.plog` is never committed:** `.gitignore` has `docs/evidence/soak-*/plant.plog`
-  (about 11 MB of binary, public repo). If the graders need it, it goes to **Canvas with the
+  (about 10 MB of binary, public repo). If the graders need it, it goes to **Canvas with the
   transcripts**.
 - Commit the rest by name, e.g.
   `git add cs370_plant_feeder/docs/evidence/soak-<date>/plant.log ...` (never `git add -A`).
 
 The numbers in EVALUATION.md §2 come from this folder only; §2 says which field gives which
 number.
+
+## 8. If something goes wrong
+In each case: write down what you saw and when (copy the lines), before changing anything. The
+pump stays SIMULATED throughout; none of these can leave water running.
+
+### The sampler restarts in a loop
+`plant.log` keeps getting `kind=exit name=sampler ... how=exited:3` (3 = `EXIT_DEVICE`) and
+`kind=restart name=sampler`, with delays growing to 60 s. The reason is in the journal, in the
+sampler's own line just before each exit:
+```
+journalctl --user -u plant-supervisor --no-pager | grep '\[sampler\]' | tail -n 5
+```
+- `open /dev/serial/by-id/...: No such file or directory`: the Uno is unplugged, or shows up
+  under another name. Check `ls -l /dev/serial/by-id/` against `CFG_SERIAL_DEV` (step 3).
+- `open ...: Permission denied`: you are not in `dialout` (step 3; reboot after adding it).
+- `no valid frame for ... ms` or `EOF on ... (unplugged?)`: the port opens but the Uno sends
+  nothing usable. Stop the service and try `build/bin/sampler -p` (step 3).
+
+Once the cause is fixed the next restart picks it up by itself (within 60 s); nothing needs
+restarting. The hub keeps running meanwhile and marks the soil reading stale, so it won't water.
+During the soak, a loop like this is a result to report, not something to hide.
+
+### The hub is killed as HUNG at startup
+The journal shows `hub HUNG (no heartbeat for 3xxxx ms) -> SIGKILL; no heartbeat since it
+started`, and `plant.log` a `kind=hung name=hub ... hb_age_ms=-1` line. The hub sends its first
+heartbeat only after replaying the whole log, and the supervisor allows
+`CFG_HEARTBEAT_STARTUP_MS` (30 s, UNMEASURED) for that.
+- Look for `[hub] water: replayed N records` between `started hub` and the HUNG line. If it never
+  comes, the replay took longer than 30 s: check `ls -l ~/plant-data/plant.plog` and the replay
+  time from practice step 2. The fix is a larger `CFG_HEARTBEAT_STARTUP_MS` in
+  `src/common/config.h` (a code change: commit it, `make test`, and start the soak again).
+- If the hub was killed later, while running (`hb_age_ms` 5000 or more, a heartbeat after
+  `hb=`), the heartbeat line shows what it was doing: `max_sync_us` climbing to seconds means a
+  slow SD card; counters that stopped moving mean a real hang. Keep both lines for the report.
+
+### No lines in plant.log
+- **No file, or the service isn't running:** `systemctl --user status plant-supervisor`. If it
+  failed with "No such file or directory", the repo path on line 25 of the unit is wrong, or
+  `make` hasn't been run (step 4).
+- **The supervisor runs but can't write it:** the journal has one line
+  `soak log .../plant.log: mkdir failed: ...`, `open failed: ...` or `write failed: ...` (it only
+  says it once, then goes on supervising without the log):
+  ```
+  journalctl --user -u plant-supervisor --no-pager | grep 'soak log'
+  ls -ld ~/plant-data ~/plant-data/plant.log
+  df -h ~
+  ```
+  `Permission denied` usually means the data dir was made by root (e.g. an earlier `sudo` run):
+  `sudo chown -R "$USER" ~/plant-data`. `No space left on device`: free some space. Then
+  `systemctl --user restart plant-supervisor`.
+- **Only the start line:** status lines come once a minute; wait a minute.
+- **It didn't come back after a reboot:** check `loginctl show-user "$USER" -p Linger` says
+  `Linger=yes` (step 4) and `systemctl --user is-enabled plant-supervisor` says `enabled`.
