@@ -382,6 +382,8 @@ static bool wait_logged;      /* the "not ready" line for this wait has been wri
  * like any first start, that stops the supervisor (exit 2). */
 static int start_in_order(void)
 {
+    if (stopping) /* a shutdown during the wait starts nothing new */
+        return 0;
     while (first_started < NKIDS) {
         struct child *c = &kids[first_started];
         if (c->waits_for) {
@@ -441,6 +443,9 @@ static void begin_stop(const char *why)
             kids[i].restart_at_ms = 0;
         }
     }
+    /* Stopping while a first start still waits for its socket: those children never start. */
+    for (size_t i = first_started; i < NKIDS; i++)
+        sup_log("%s: never started (stopping)", kids[i].name);
     signal_all(SIGTERM);
 }
 
