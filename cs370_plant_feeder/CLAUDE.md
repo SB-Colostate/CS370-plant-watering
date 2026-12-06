@@ -40,7 +40,8 @@ Mechanisms D (custom storage) and E (multi-process with IPC and supervision).
 * Pump control (`src/actuator/pump.c`) enforces the 10-minute cap and its own hub-silence cutoff. `pumpd` runs it as a separate process; the hub still runs it in-process with the simulated relay (interim, not for a real pump).
 * The engine waters only when the soil has been dry for the dwell time, the tank is above reserve, both sensors are fresh, and the rate limit and daily cap allow it. After each watering it compares tank drop and soil rise; faults lock out until a person acknowledges.
 * Lockouts and limits survive restarts: the hub replays the whole log at startup.
-* Not built: the supervisor (restarts, heartbeat log), GPIO relay backend.
+* Supervisor skeleton (`src/supervisor`): starts pumpd, hub and sampler, prints their stderr with a timestamp and name, logs how each exits, and stops them all on SIGTERM/SIGINT (SIGKILL after `CFG_STOP_GRACE_MS`). Start/stop/logging only: no restarts or heartbeats yet. It never touches the relay. SIMULATED only; the hub still runs its own simulated pump until it switches to pumpd.
+* Not built: supervisor restarts and heartbeat log, GPIO relay backend.
 
 ## Development rules
 
@@ -61,13 +62,14 @@ Mechanisms D (custom storage) and E (multi-process with IPC and supervision).
 
 Run from the repo root (target: Pi, gcc 14, aarch64; so far run on x86_64 Kali WSL2, gcc 14):
 
-* `make` builds `build/bin/{hub,sampler,plantctl,pumpd}`.
+* `make` builds `build/bin/{hub,sampler,plantctl,pumpd,supervisor}`.
 * `make test` runs every unit test (`tests/test_*.c`) and integration script (`tests/it_*.sh`). All simulated; no hardware needed. `it_plantctl_events.sh` needs `flock` (util-linux).
 * Sanitizers on x86_64: `make BUILD=build-san EXTRA_CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all" test`.
 * `make asan` rebuilds into `build-asan/` with UBSan and runs the same tests under valgrind memcheck. GCC's ASan cannot run on the stock Pi kernel (39-bit VA); see the Makefile. Needs `sudo apt install valgrind`.
 * Live run: `build/bin/hub &` then `build/bin/sampler [-D /dev/serial/by-id/...]` (data in `~/plant-data`). Inspect with `build/bin/plantctl status` and `build/bin/plantctl tail N`. `hub -t` = short engine timings, tests only.
+* Supervisor (skeleton): `build/bin/supervisor --sim [-d DIR]` starts `pumpd`, `hub` and `sampler` from its own directory and logs their stderr as `<time> [name] line`. Ctrl-C or SIGTERM stops them all. Tested by `tests/it_supervisor.sh`.
 
-Not implemented yet, so no commands: supervisor, soak test, power-pull trials.
+Not implemented yet, so no commands: supervisor restarts and heartbeats, soak test, power-pull trials.
 
 Do not invent build or test commands for functionality that has not yet been implemented.
 

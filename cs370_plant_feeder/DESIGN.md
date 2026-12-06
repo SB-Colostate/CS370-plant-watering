@@ -163,7 +163,7 @@ Updated at M3 to show who actually wrote each part. The M2 proposal had Sam on `
 | Storage layer (mechanism D): `src/store` | Jim (with Claude Code); Sam reviews | M3 | originally proposed for Sam |
 | Hub: `src/hub` (receive + store only; no state machine yet) | Jim (with Claude Code); Sam reviews | M3 | analysis engine still proposed for Sam |
 | CLI `plantctl` | Jim (with Claude Code) | M3 | read-only |
-| Supervisor (mechanism E): `src/supervisor` | — | not started | proposed: Jim |
+| Supervisor (mechanism E): `src/supervisor` | Jim (with Claude Code) | skeleton (M5) | start/stop/logging only; no restarts or heartbeats yet. SIMULATED only; the hub still runs its own simulated pump until it switches to pumpd |
 | Evaluation scripts | — | not started | shared |
 
 The non-owner reviews every diff.
