@@ -31,13 +31,16 @@
 #     failed"), and it is retried with growing delays while pumpd and the hub keep running. Once
 #     sampler is executable again, the next attempt runs it.
 # Start order (first start only; readiness from /proc/net/unix):
-# 12. in a DIR with spaces and brackets, the log shows: started pumpd, pumpd's "listening on
-#     DIR/pumpd.sock", "pumpd.sock ready", started hub, the hub's first line, "hub.sock ready",
-#     started sampler, in that order, and nothing else started in between. The hub only starts
+# 12. in a DIR with spaces and brackets, the supervisor's own lines come in this order: started
+#     pumpd, "pumpd.sock ready", started hub, "hub.sock ready", started sampler; pumpd's
+#     "listening on DIR/pumpd.sock" and the hub's first line are there too. The hub only starts
 #     if the supervisor found the exact path string pumpd bound, so this also checks the lookup.
+#     A child's own lines are NOT ordered against "ready": pumpd writes "listening on" after
+#     listen(), so the supervisor can see the socket listening before that line reaches it
+#     through the pipe (seen once under valgrind). Check 13 shows the hub waits for listen().
 # 13. a stale pumpd.sock (left by a pumpd killed with -9) doesn't start the hub early: pumpd is
-#     a stand-in that waits 1.5 s, then execs the real pumpd. The hub starts only after the real
-#     pumpd's "listening on" line, at least 1.5 s after pumpd started.
+#     a stand-in that waits 1.5 s, then execs the real pumpd. The hub starts at least 1.4 s after
+#     pumpd started, so not on the stale socket, and the real pumpd logs that it listens.
 # 14. pumpd never creates its socket (a stand-in that prints "tick N" every 200 ms and beats on
 #     fd 3, so the heartbeat watchdog leaves it alone): after the -t start wait
 #     (CFG_TEST_START_WAIT_MS, 1000 ms) the timeout is logged once, the hub and sampler never
@@ -275,8 +278,10 @@ for v in "$l1" "$l2" "$l2b" "$l3" "$l4" "$l5" "$l6" "$l7"; do
     [ -n "$v" ] || fail "order run: an expected line is missing (started/listening/ready)"
 done
 [ "$l2" -eq "$l2b" ] || fail "order run: pumpd's start line doesn't say it listens on $d5/pumpd.sock"
-[ "$l1" -lt "$l2" ] && [ "$l2" -lt "$l3" ] && [ "$l3" -lt "$l4" ] && [ "$l4" -lt "$l5" ] &&
-    [ "$l5" -lt "$l6" ] && [ "$l6" -lt "$l7" ] ||
+# only the supervisor's own lines are ordered (see the header): pumpd and hub lines are relayed
+# through pipes and may be printed after the supervisor saw their socket
+[ "$l1" -lt "$l2" ] && [ "$l1" -lt "$l3" ] && [ "$l3" -lt "$l4" ] && [ "$l4" -lt "$l5" ] &&
+    [ "$l4" -lt "$l6" ] && [ "$l6" -lt "$l7" ] ||
     fail "order run: out of order (lines $l1 $l2 $l3 $l4 $l5 $l6 $l7)"
 [ "$(grep -c '\[supervisor\] started hub pid' "$log")" -eq 1 ] || fail "order run: hub started more than once"
 w1=$(sed -n 's/.*\[supervisor\] pumpd\.sock ready after \([0-9]*\) ms; starting hub$/\1/p' "$log")
@@ -302,9 +307,9 @@ log="$root/supervisor6.err"
 $RUNNER "$bin6/supervisor" -t -d "$d6" --sim 2>"$log" &
 sup=$!; sups="$sups $sup"
 wait_until 10 'grep -q "\[supervisor\] started hub pid" "$log"' || fail "stale run: hub never started"
-l1=$(at "listening on $d6/pumpd.sock")
-l2=$(at "[supervisor] started hub pid")
-[ -n "$l1" ] && [ "$l1" -lt "$l2" ] || fail "stale run: hub started before pumpd was listening (stale socket counted as ready)"
+wait_until 5 '[ -n "$(at "listening on $d6/pumpd.sock")" ]' || fail "stale run: the real pumpd never logged that it listens"
+# Not line order (pumpd's line is relayed through a pipe, see check 12): the stand-in only execs
+# pumpd after 1.5 s, so a hub started earlier was started on the stale socket.
 early=$(( $(line_ms "$(grep -F '[supervisor] started hub pid' "$log")") - $(line_ms "$(grep -F '[supervisor] started pumpd pid' "$log")") ))
 [ "$early" -ge 1400 ] || fail "stale run: hub started ${early} ms after pumpd (stand-in waits 1500 ms)"
 pp=$(child_pid pumpd); hp=$(child_pid hub); kids="$kids $pp $hp"
@@ -312,7 +317,7 @@ kill -TERM "$sup"
 wait_until 5 '! alive "$sup"' || fail "stale run: supervisor still running 5 s after SIGTERM"
 rc=0; wait "$sup" || rc=$?
 [ "$rc" -eq 0 ] || fail "stale run: supervisor exited $rc"
-echo "13. stale pumpd.sock: hub started ${early} ms after pumpd, after it was really listening: PASS"
+echo "13. stale pumpd.sock: hub started ${early} ms after pumpd (stand-in waits 1500 ms), not on the stale socket: PASS"
 
 start_wait_ms=1000 # CFG_TEST_START_WAIT_MS (-t)
 bin7="$root/bin7"; mkdir -p "$bin7"
