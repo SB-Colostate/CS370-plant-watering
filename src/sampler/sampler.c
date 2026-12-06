@@ -108,6 +108,17 @@ static void beat(struct hb *hb, uint64_t now, const struct sampler *sp, uint64_t
             (unsigned long long)((now - last_valid) / 1000000u));
 }
 
+/* ms until the next heartbeat is due (rounded up), or -1 if heartbeats are off. */
+static int hb_due_ms(const struct hb *hb, uint64_t now)
+{
+    if (!hb_on(hb))
+        return -1;
+    if (!hb->beaten)
+        return 0;
+    uint64_t due = hb->last_ns + (uint64_t)CFG_HEARTBEAT_PERIOD_MS * 1000000u;
+    return now >= due ? 0 : (int)((due - now + 999999u) / 1000000u);
+}
+
 static void usage(void)
 {
     fprintf(stderr, "usage: sampler [-D device] [-d datadir] [-p] [--heartbeat-fd N]   (-p: print "
@@ -192,8 +203,16 @@ int main(int argc, char **argv)
     int rc = EXIT_OK;
 
     while (!stop) {
+        /* Beat on every pass, and wake up for the next beat even if no byte arrives: the Uno
+         * takes ~2 s to boot after the port is opened, and a stalled Uno sends nothing until
+         * the frame timeout. A quiet port must still look alive to the supervisor. */
+        uint64_t now = mono_ns();
+        beat(&hb, now, &sp, last_valid);
+        int timeout = 1000, hb_due = hb_due_ms(&hb, now);
+        if (hb_due >= 0 && hb_due < timeout)
+            timeout = hb_due;
         struct pollfd pfd = {.fd = fd, .events = POLLIN};
-        int pr = poll(&pfd, 1, 1000);
+        int pr = poll(&pfd, 1, timeout);
         if (pr < 0 && errno != EINTR) {
             perror("sampler: poll");
             rc = EXIT_SYSERR;
@@ -238,7 +257,6 @@ int main(int argc, char **argv)
                 len = 0;
             }
         }
-        beat(&hb, mono_ns(), &sp, last_valid);
         if (mono_ns() - last_valid > timeout_ns) {
             fprintf(stderr, "sampler: no valid frame for %llu ms\n",
                     (unsigned long long)(timeout_ns / 1000000u));
