@@ -28,6 +28,8 @@
 #include "common/exitcodes.h"
 #include "common/heartbeat.h"
 #include "common/paths.h"
+#include "store/store.h"
+#include "web/webstate.h"
 
 /* One connection. A client sends one request, gets one reply and is closed (Connection: close).
  * Everything is non-blocking in one poll() loop, so no client can stall the others. */
@@ -44,6 +46,7 @@ struct client {
 };
 
 static struct client clients[CFG_WEB_MAX_CLIENTS];
+static struct webstate ws; /* what the log says, read incrementally */
 static unsigned nclients;
 
 /* Counters, for the heartbeat. */
@@ -97,12 +100,49 @@ static void accept_all(int lfd, int64_t now)
     }
 }
 
-/* The page itself (no headers). Returns its length, or 0 if it didn't fit in n bytes. */
+/* "412 raw, 3.2 s ago" for a sensor record, from CLOCK_MONOTONIC like plantctl status. */
+static void fmt_reading(const struct record *r, bool have, char *out, size_t n)
+{
+    if (!have) {
+        snprintf(out, n, "no samples");
+        return;
+    }
+    char val[32];
+    if (r->sensor_id == SENSOR_LEVEL && (r->flags & REC_F_NO_ECHO))
+        snprintf(val, sizeof val, "no echo");
+    else if (r->sensor_id == SENSOR_LEVEL)
+        snprintf(val, sizeof val, "%d.%d cm", r->value / 10, r->value % 10);
+    else
+        snprintf(val, sizeof val, "%d raw", r->value);
+    uint64_t now = web_mono_ns();
+    if (r->mono_ns > now)
+        snprintf(out, n, "%s, from an earlier boot", val);
+    else
+        snprintf(out, n, "%s, %.1f s ago", val, (double)(now - r->mono_ns) / 1e9);
+}
+
+/* The page itself (no headers). Returns its length, or 0 if it didn't fit in n bytes.
+ * Plain text for now. */
 static size_t render_page(char *out, size_t n)
 {
-    int len = snprintf(out, n,
-                       "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">"
-                       "<title>Plant</title></head><body><p>plantweb: no status yet</p></body></html>\n");
+    webstate_read(&ws, CFG_WEB_READ_CHUNK);
+    int hub = store_locked(ws.dir);
+    struct web_engine en;
+    webstate_engine(&ws, hub, &en);
+    char soil[64], level[64];
+    fmt_reading(&ws.soil, ws.have_soil, soil, sizeof soil);
+    fmt_reading(&ws.level, ws.have_level, level, sizeof level);
+    int len = snprintf(
+        out, n,
+        "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>Plant</title></head>"
+        "<body><pre>\nlog: %s, %u of %u records read%s\nhub: %s\nsoil: %s\ntank: %s\n"
+        "phase: %s\nblocks: 0x%02x%s\nlockout: %s%s\n</pre></body></html>\n",
+        ws.fd >= 0 ? "open" : "none yet", ws.next, ws.total, webstate_caught_up(&ws) ? "" : " (reading)",
+        hub == 1 ? "running" : hub == 0 ? "not running" : "unknown", soil, level,
+        ws.have_phase ? eng_phase_name((enum eng_phase)ws.phase.value) : "not logged since START",
+        ws.have_blocks ? (unsigned)ws.blocks.value : 0u, ws.have_blocks ? "" : " (not logged since START)",
+        en.unknown ? "unknown" : en.locked ? eng_lock_name(en.why) : "none",
+        en.in_progress ? " (watering in progress)" : "");
     return len > 0 && (size_t)len < n ? (size_t)len : 0;
 }
 
@@ -189,8 +229,10 @@ static void beat(struct hb *hb)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     hb_beat(hb, (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec,
-            "plantweb pid=%ld clients=%u accepted=%lu requests=%lu pages=%lu not_found=%lu dropped=%lu",
-            (long)getpid(), nclients, st.accepted, st.requests, st.pages, st.not_found, st.dropped);
+            "plantweb pid=%ld records=%u clients=%u accepted=%lu requests=%lu pages=%lu not_found=%lu "
+            "dropped=%lu",
+            (long)getpid(), ws.next, nclients, st.accepted, st.requests, st.pages, st.not_found,
+            st.dropped);
 }
 
 /* ms until the next heartbeat is due (rounded up), or -1 if heartbeats are off. */
@@ -317,14 +359,17 @@ int main(int argc, char **argv)
 
     for (unsigned i = 0; i < CFG_WEB_MAX_CLIENTS; i++)
         clients[i].fd = -1;
+    webstate_init(&ws, dir);
     bool stop = false;
     int rc = EXIT_OK;
     while (!stop) {
         /* Beat on every pass (the first one now that it is listening), and wake up for the next
          * beat, the earliest client deadline, and at least once a second. */
+        /* New log records, at most CFG_WEB_READ_CHUNK a pass; while catching up, don't sleep. */
+        webstate_read(&ws, CFG_WEB_READ_CHUNK);
         beat(&hb);
         int64_t now = now_ms();
-        int timeout = 1000, hb_due = hb_due_ms(&hb);
+        int timeout = webstate_caught_up(&ws) ? 1000 : 0, hb_due = hb_due_ms(&hb);
         if (hb_due >= 0 && hb_due < timeout)
             timeout = hb_due;
         struct pollfd pfd[2 + CFG_WEB_MAX_CLIENTS];
@@ -371,6 +416,7 @@ int main(int argc, char **argv)
             client_close(&clients[i], false);
     fprintf(stderr, "plantweb: accepted=%lu requests=%lu pages=%lu not_found=%lu dropped=%lu\n",
             st.accepted, st.requests, st.pages, st.not_found, st.dropped);
+    webstate_close(&ws);
     close(lfd);
     close(sig);
     fprintf(stderr, "plantweb: exit %d\n", rc);

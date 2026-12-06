@@ -59,6 +59,9 @@
 #define CFG_WEB_CLIENT_TIMEOUT_MS 3000
 #define CFG_WEB_REQ_MAX           2048 /* request bytes (line + headers); more: dropped */
 #define CFG_WEB_MAX_CLIENTS       16   /* at once; more wait in the listen backlog */
+/* Log records read per pass of the loop. A long log (48 h is ~300k records) is caught up over
+ * several passes, so the loop keeps serving and beating meanwhile. UNMEASURED on the Pi. */
+#define CFG_WEB_READ_CHUNK        20000
 
 /* Pump safety (CLAUDE.md hard constraint): no single pump run may exceed 10 minutes. Enforced by
  * the pump-control layer and the supervisor; the engine only refuses to ask for more.
