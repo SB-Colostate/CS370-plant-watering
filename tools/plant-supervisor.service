@@ -1,4 +1,4 @@
-# plant-supervisor.service: runs the plant supervisor (pumpd, hub, sampler) at boot, as a systemd
+# plant-supervisor.service: runs the plant supervisor (pumpd, hub, sampler, plantweb) at boot, as a systemd
 # USER service: it runs as you, with no root except the one-time `loginctl enable-linger`.
 # Nothing in the repo installs it; cs370_plant_feeder/docs/soak.md has the steps:
 #   mkdir -p ~/.config/systemd/user
@@ -10,7 +10,7 @@
 
 [Unit]
 # What `systemctl --user status plant-supervisor` shows.
-Description=CS370 plant supervisor (pumpd, hub, sampler; SIMULATED pump)
+Description=CS370 plant supervisor (pumpd, hub, sampler, plantweb; SIMULATED pump)
 # Never stop restarting it: no limit on how often it may be started.
 StartLimitIntervalSec=0
 # Deliberately no After=/Wants= on any network target: the product must keep working with the
