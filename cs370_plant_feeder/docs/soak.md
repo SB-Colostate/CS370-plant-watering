@@ -143,3 +143,56 @@ systemctl --user status plant-supervisor --no-pager     # active (running)
     ```
 
 If anything in 1-9 didn't look as described, see section 8 before starting the soak.
+
+## 6. The 48 h run
+1. Check the starting point and write it down (date, time, the hash from step 1):
+   ```
+   date; git log -1 --oneline; git status --short
+   df -h ~ | tail -n 1            # free space: the soak log is about 2 MB, plant.plog about 11 MB
+   ls -l ~/plant-data/plant.plog  # size before the run
+   ```
+2. Start it (it is enabled since the practice run, so it would also start after a reboot):
+   ```
+   systemctl --user start plant-supervisor
+   head -n 1 ~/plant-data/plant.log     # kind=start ... test_timings=0 rev=<that hash>
+   ```
+3. Leave it alone for 48 h: no `make`, no `git pull`, no fault tests. The Uno stays plugged in and
+   the pump stays SIMULATED. A power cut or reboot during the soak is a real event: don't restart
+   anything by hand, write down when it happened; the service comes back on its own and the soak
+   log shows a second `kind=start` line.
+4. Check-ins (about every 12 h; read-only):
+   ```
+   systemctl --user is-active plant-supervisor
+   tail -n 4 ~/plant-data/plant.log
+   grep -cE 'kind=(hung|exit|restart)' ~/plant-data/plant.log
+   ```
+   Note the time and anything odd. Don't fix things mid-run unless the hardware is at risk: a
+   fix restarts the clock.
+5. After 48 h, stop it and check it stopped cleanly (as in practice step 9):
+   ```
+   date; systemctl --user stop plant-supervisor
+   journalctl --user -u plant-supervisor --no-pager | tail -n 8
+   ```
+   Then `systemctl --user disable plant-supervisor` if the Pi shouldn't run it at the next boot.
+
+## 7. Collect the evidence
+With the supervisor stopped, from the repo:
+```
+tools/soak_collect.sh
+```
+It only reads: it never changes anything in `~/plant-data`. It copies everything into
+`cs370_plant_feeder/docs/evidence/soak-<date>/` (it refuses to overwrite a folder that exists):
+`plant.log`, `plant.plog`, `plantctl status` and `plantctl tail` output, the unit's journal, the
+commit and `git status`, and `uname`, uptime and free disk. Its last lines say what it wrote.
+
+Before committing anything from that folder:
+- **Read the files.** The repo is public. Paths in `plant.log` and the journal show your username
+  and hostname; remove anything you don't want published.
+- **`plant.plog` is never committed:** `.gitignore` has `docs/evidence/soak-*/plant.plog`
+  (about 11 MB of binary, public repo). If the graders need it, it goes to **Canvas with the
+  transcripts**.
+- Commit the rest by name, e.g.
+  `git add cs370_plant_feeder/docs/evidence/soak-<date>/plant.log ...` (never `git add -A`).
+
+The numbers in EVALUATION.md §2 come from this folder only; §2 says which field gives which
+number.
