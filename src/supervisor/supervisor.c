@@ -351,6 +351,21 @@ static void start_due(int64_t now)
     }
 }
 
+/* How many children have had their first start, in table order (pumpd, hub, sampler). */
+static size_t first_started;
+
+/* First start of the next children in table order. Returns 0, or -1 if one could not be started
+ * (pipe or fork failed): like any first start, that stops the supervisor (exit 2). */
+static int start_in_order(void)
+{
+    while (first_started < NKIDS) {
+        if (spawn(&kids[first_started]) < 0)
+            return -1;
+        first_started++;
+    }
+    return 0;
+}
+
 static size_t pending_restarts(void)
 {
     size_t n = 0;
@@ -467,17 +482,17 @@ int main(int argc, char **argv)
     }
 
     int rc = EXIT_OK;
-    for (size_t i = 0; i < NKIDS; i++) {
-        if (spawn(&kids[i]) < 0) {
+    if (spawn(&kids[0]) < 0) /* pumpd; the others are started in order from the loop */
+        return EXIT_SYSERR;
+    first_started = 1;
+
+    /* Copy the children's stderr, start the rest in order, reap them as they exit and restart
+     * them after their backoff, until none is running, waiting to restart or still to start. */
+    while (reap() + pending_restarts() + (stopping ? 0 : NKIDS - first_started) > 0) {
+        if (!stopping && start_in_order() < 0) {
             rc = EXIT_SYSERR;
             begin_stop("startup failed");
-            break;
         }
-    }
-
-    /* Copy the children's stderr, reap them as they exit and restart them after their backoff,
-     * until none is running or waiting to restart. */
-    while (reap() + pending_restarts() > 0) {
         if (stopping && stop_deadline_ms - now_ms() <= 0) {
             kill_rest();
             break;
