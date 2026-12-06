@@ -25,8 +25,9 @@
  * mask before exec; otherwise its own signal handlers would never run.
  * How each child exited is logged with the names in common/exitcodes.h, or the signal.
  *
- * SIGTERM / SIGINT: SIGTERM to every child, keep printing their output and reaping them for up
- * to CFG_STOP_GRACE_MS, SIGKILL whatever is left, then exit 0.
+ * SIGTERM / SIGINT: pending restarts are cancelled and nothing is restarted from then on.
+ * SIGTERM to every child, keep printing their output and reaping them for up to
+ * CFG_STOP_GRACE_MS, SIGKILL whatever is left, then exit 0.
  * Exit: 0 after a stop; 1 bad arguments; 2 a system call failed
  * at startup (the children already started are stopped the same way first).
  */
@@ -57,6 +58,10 @@ static char dir[PATH_MAX];
 static uint32_t backoff_min_ms = CFG_BACKOFF_MIN_MS;
 static uint32_t backoff_max_ms = CFG_BACKOFF_MAX_MS;
 static uint32_t stable_uptime_ms = CFG_STABLE_UPTIME_MS;
+
+/* Set by SIGTERM/SIGINT (or a startup failure). From then on nothing is (re)started. */
+static bool stopping;
+static int64_t stop_deadline_ms;
 
 #define ARGS_MAX 4       /* arguments after argv[0], at most */
 #define SUP_LINE_MAX 512 /* a longer line from a child is printed in pieces */
@@ -291,6 +296,11 @@ static size_t reap(void)
             if (c->pid != pid)
                 continue;
             close_pipe(c);
+            if (stopping) {
+                log_exit(c, status, "; not restarted (stopping)");
+                c->pid = 0;
+                continue;
+            }
             int64_t now = now_ms();
             uint32_t delay = backoff_next(&c->bo, (uint64_t)(now - c->started_ms));
             char then[64];
@@ -348,8 +358,6 @@ static void signal_all(int sig)
             kill(kids[i].pid, sig);
 }
 
-static bool stopping;
-static int64_t stop_deadline_ms;
 
 /* Ask every child to stop. The main loop SIGKILLs the rest at the deadline. */
 static void begin_stop(const char *why)
@@ -359,6 +367,12 @@ static void begin_stop(const char *why)
     stopping = true;
     stop_deadline_ms = now_ms() + CFG_STOP_GRACE_MS;
     sup_log("%s: SIGTERM to every child, SIGKILL after %d ms", why, CFG_STOP_GRACE_MS);
+    for (size_t i = 0; i < NKIDS; i++) {
+        if (kids[i].restart_at_ms) {
+            sup_log("%s: pending restart cancelled (stopping)", kids[i].name);
+            kids[i].restart_at_ms = 0;
+        }
+    }
     signal_all(SIGTERM);
 }
 
