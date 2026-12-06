@@ -9,6 +9,9 @@
 #     attached the sampler keeps running and this is reported as SKIP, not PASS.
 #  5. SIGTERM: pumpd and hub stop on their own (exit 0, not SIGKILL), no child is left, the
 #     supervisor exits 0 within CFG_STOP_GRACE_MS (3000) + 2 s, the relay file reads OFF
+#  6. SIGKILL fallback: a second supervisor in a new dir, hub frozen (SIGSTOP) so it can't act on
+#     SIGTERM. The hub is SIGKILLed once CFG_STOP_GRACE_MS has passed (not before), pumpd still
+#     exits 0, no child is left, the supervisor exits 0, all within the grace + 2 s.
 # Every wait is bounded, so a broken supervisor fails the test instead of hanging it.
 set -eu
 BIN=${BIN:?BIN not set}
@@ -78,4 +81,26 @@ grep -q "\[supervisor\] hub (pid $hp) exited 0 (EXIT_OK)" "$log" || fail "hub di
 grep -Eq "still running: SIGKILL|killed by signal" "$log" && fail "a child had to be killed"
 [ "$(cat "$d/pump.sim")" = "0" ] || fail "relay file not OFF: $(cat "$d/pump.sim")"
 echo "5. SIGTERM: children stopped cleanly, supervisor exit 0, relay OFF: PASS"
+grace_ms=3000 # CFG_STOP_GRACE_MS
+d2="$root/d2"; mkdir -p "$d2"
+log="$root/supervisor2.err"   # child_pid and fail() use $log
+$RUNNER "$BIN/supervisor" -d "$d2" --sim 2>"$log" &
+sup=$!
+wait_until 10 '[ -S "$d2/pumpd.sock" ] && [ -S "$d2/hub.sock" ]' || fail "second run: pumpd and hub did not start"
+pp=$(child_pid pumpd); hp=$(child_pid hub); sp=$(child_pid sampler)
+kids="$kids $pp $hp $sp"
+[ -n "$pp" ] && [ -n "$hp" ] || fail "second run: missing 'started NAME pid N' lines"
+kill -STOP "$hp"
+t0=$(date +%s%N)
+kill -TERM "$sup"
+wait_until $(( grace_ms / 1000 + 2 )) '! alive "$sup"' || fail "supervisor still running $(( grace_ms / 1000 + 2 )) s after SIGTERM with the hub frozen"
+ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+rc=0; wait "$sup" || rc=$?
+[ "$rc" -eq 0 ] || fail "supervisor exited $rc after SIGKILLing the hub"
+[ "$ms" -ge $(( grace_ms - 100 )) ] || fail "supervisor finished after $ms ms: the hub was killed before the grace period"
+grep -q "\[supervisor\] hub (pid $hp) still running: SIGKILL" "$log" || fail "no 'hub still running: SIGKILL' line"
+grep -q "\[supervisor\] hub (pid $hp) killed by signal 9 (SIGKILL)" "$log" || fail "hub not logged as killed by SIGKILL"
+grep -q "\[supervisor\] pumpd (pid $pp) exited 0 (EXIT_OK)" "$log" || fail "pumpd did not exit 0 on SIGTERM"
+for p in "$pp" "$hp" "$sp"; do alive "$p" && fail "child pid $p still running after the supervisor exited"; done
+echo "6. frozen hub SIGKILLed after the grace period, supervisor exit 0 after $ms ms: PASS"
 echo "it_supervisor: PASS"
