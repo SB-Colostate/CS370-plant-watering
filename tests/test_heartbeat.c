@@ -1,5 +1,6 @@
 /* Heartbeat helper (src/common/heartbeat.c): off, bad fds, rate limit, full pipe, closed reader.
  * Time is passed in, so nothing here sleeps. */
+#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <string.h>
@@ -127,6 +128,63 @@ static void test_long_line_cut_short(void)
     close(p[1]);
 }
 
+static char big_buf[1 << 17]; /* more than a pipe holds (64 KiB on Linux) */
+
+static void test_full_pipe_does_not_block(void)
+{
+    int p[2];
+    struct hb hb;
+    open_pipe(p, &hb);
+
+    /* If hb_init didn't make the write end O_NONBLOCK, filling the pipe or the beat itself would
+     * block: SIGALRM then kills the test instead of hanging make test. */
+    alarm(10);
+
+    /* Fill the pipe. */
+    char f[512];
+    memset(f, 'f', sizeof f);
+    size_t filled = 0;
+    ssize_t w;
+    while ((w = write(p[1], f, sizeof f)) > 0)
+        filled += (size_t)w;
+    CHECK(w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+    CHECK(filled > 0);
+
+    hb_beat(&hb, 0, "beat %d", 1);
+    alarm(0);
+    CHECK(hb_on(&hb)); /* a full pipe is not an error */
+
+    /* The skipped beat wrote nothing, not even part of a line. */
+    size_t got = drain(p[0], big_buf, sizeof big_buf);
+    CHECK(got == filled);
+    CHECK(memchr(big_buf, 'b', got) == NULL);
+    CHECK(memchr(big_buf, '\n', got) == NULL);
+
+    /* The skip still counts as this period's beat; the next period writes a whole line. */
+    hb_beat(&hb, 500 * MS, "beat %d", 2);
+    CHECK(drain(p[0], big_buf, sizeof big_buf) == 0);
+    hb_beat(&hb, 1000 * MS, "beat %d", 3);
+    drain(p[0], big_buf, sizeof big_buf);
+    CHECK(strcmp(big_buf, "beat 3\n") == 0);
+    close(p[0]);
+    close(p[1]);
+}
+
+static void test_closed_reader_turns_off(void)
+{
+    int p[2];
+    struct hb hb;
+    open_pipe(p, &hb);
+    close(p[0]); /* the supervisor went away */
+
+    fprintf(stderr, "(test_heartbeat: one 'heartbeat off' line is expected next)\n");
+    hb_beat(&hb, 0, "beat %d", 1); /* EPIPE, not killed: SIGPIPE is ignored in main */
+    CHECK(!hb_on(&hb));
+    hb_beat(&hb, 5000 * MS, "beat %d", 2); /* off for good: no second error line */
+    CHECK(!hb_on(&hb));
+    close(p[1]);
+}
+
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN); /* as every daemon using a heartbeat must (heartbeat.h) */
@@ -135,5 +193,7 @@ int main(void)
     RUN(test_good_fd_is_nonblocking);
     RUN(test_one_line_per_second);
     RUN(test_long_line_cut_short);
+    RUN(test_full_pipe_does_not_block);
+    RUN(test_closed_reader_turns_off);
     return unit_done("test_heartbeat");
 }
