@@ -28,7 +28,7 @@ PUMP_OBJS   = $(OBJ)/src/actuator/pump.o $(OBJ)/src/actuator/pump_sim.o
 PUMPD_OBJS  = $(OBJ)/src/pumpd/pumpmsg.o $(OBJ)/src/pumpd/client.o
 FILTER_OBJS = $(OBJ)/src/analysis/filters.o
 
-PROGS   = $(BIN)/plantctl $(BIN)/sampler $(BIN)/hub $(BIN)/pumpd
+PROGS   = $(BIN)/plantctl $(BIN)/sampler $(BIN)/hub $(BIN)/pumpd $(BIN)/supervisor
 # evaluation helpers: `make eval`, not run by `make test`
 EVAL    = $(BIN)/bench_store
 TESTS   = $(BIN)/test_smoke $(BIN)/test_record $(BIN)/test_store $(BIN)/test_parse \
@@ -80,6 +80,7 @@ $(BIN)/test_pumpctl: $(OBJ)/tests/test_pumpctl.o $(PUMP_OBJS)
 $(BIN)/test_pump_engine: $(OBJ)/tests/test_pump_engine.o $(ENGINE_OBJS) $(PUMP_OBJS)
 $(BIN)/pumpd:       $(OBJ)/src/pumpd/pumpd.o $(OBJ)/src/pumpd/pumpmsg.o $(OBJ)/src/actuator/pump.o \
                     $(OBJ)/src/actuator/pump_simfile.o $(COMMON_OBJS)
+$(BIN)/supervisor:  $(OBJ)/src/supervisor/supervisor.o $(COMMON_OBJS)
 $(BIN)/pumpcli:     $(OBJ)/tests/pumpcli.o $(PUMPD_OBJS) $(OBJ)/src/actuator/pump.o
 $(BIN)/test_pumpmsg: $(OBJ)/tests/test_pumpmsg.o $(PUMPD_OBJS)
 $(BIN)/test_water_ack: $(OBJ)/tests/test_water_ack.o $(OBJ)/src/hub/water.o $(OBJ)/src/actuator/pump_simfile.o \
