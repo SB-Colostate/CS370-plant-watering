@@ -5,6 +5,13 @@
  * --sim is required: it is passed to pumpd, whose SIMULATED relay is the only backend so far.
  * DIR defaults to ~/plant-data and is passed to every child as -d DIR.
  *
+ * THE SUPERVISOR NEVER TOUCHES THE PUMP OR ANY GPIO. pumpd is the only process that drives the
+ * relay. If pumpd dies or hangs, the backstop is pumpd's own OFF at its next start plus a relay
+ * wired to go OFF when its pin isn't driven (docs/pumpd.md, "Signals and exit codes"), not code
+ * here. SIMULATED only; the hub still runs its own simulated pump until it switches to pumpd.
+ *
+ * SKELETON: start, stop and logging only. No restarts and no heartbeats yet (next PRs).
+ *
  * Logging: each child's stderr is a pipe to the supervisor, which writes every line on its own
  * stderr as "<local time to the ms> [<child>] <line>"; its own lines use [supervisor]. The time
  * is CLOCK_REALTIME: the Pi 3 has no RTC, so it is only right once NTP (or a person) has set the
