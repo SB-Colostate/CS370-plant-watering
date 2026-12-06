@@ -2,11 +2,19 @@
 
 #include <fcntl.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
+#include <unistd.h>
+
+#include "common/config.h"
+
+#define MS 1000000ULL
 
 int hb_init(struct hb *hb, int fd)
 {
     hb->fd = -1;
+    hb->beaten = false;
+    hb->last_ns = 0;
     if (fd == -1)
         return 0;
     if (fd < 0)
@@ -23,6 +31,30 @@ int hb_init(struct hb *hb, int fd)
                         "heartbeat kills this process\n");
     hb->fd = fd;
     return 0;
+}
+
+void hb_beat(struct hb *hb, uint64_t now_ns, const char *fmt, ...)
+{
+    if (hb->fd < 0)
+        return;
+    if (hb->beaten && now_ns - hb->last_ns < CFG_HEARTBEAT_PERIOD_MS * MS)
+        return;
+    hb->beaten = true;
+    hb->last_ns = now_ns;
+
+    char line[HB_LINE_MAX];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(line, sizeof line - 1, fmt, ap); /* room left for the newline */
+    va_end(ap);
+    if (n < 0)
+        return;
+    if ((size_t)n > sizeof line - 2)
+        n = (int)(sizeof line - 2); /* cut short */
+    line[n++] = '\n';
+    /* O_NONBLOCK (hb_init): this never waits for the reader. */
+    ssize_t w = write(hb->fd, line, (size_t)n);
+    (void)w;
 }
 
 bool hb_on(const struct hb *hb)

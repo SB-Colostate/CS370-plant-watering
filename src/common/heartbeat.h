@@ -10,15 +10,29 @@
 #define PLANT_HEARTBEAT_H
 
 #include <stdbool.h>
+#include <stdint.h>
+
+/* Longest line written, newline included. Under PIPE_BUF (POSIX: at least 512), so a write to a
+ * pipe is all or nothing: the reader never sees half a line. Longer lines are cut short. */
+#define HB_LINE_MAX 256
 
 struct hb {
-    int fd; /* -1: off */
+    int fd;           /* -1: off */
+    bool beaten;      /* at least one beat has been attempted */
+    uint64_t last_ns; /* time of the last attempted beat */
 };
 
 /* fd -1 turns the heartbeat off (every hb_beat does nothing) and returns 0. Otherwise fd must be
  * an open fd that can be written (the write end of a pipe). It is set O_NONBLOCK and is not
  * closed by this module. Returns 0, or -1 for a bad fd (the heartbeat is then off). */
 int hb_init(struct hb *hb, int fd);
+
+/* Write one line, made from fmt like printf, with a newline added (fmt has none). Does nothing if
+ * the heartbeat is off or the last beat was less than CFG_HEARTBEAT_PERIOD_MS ago; the first call
+ * always beats. now_ns is the caller's CLOCK_MONOTONIC time (passed in so tests need no sleep).
+ * Never blocks. Call it on every pass of the daemon's loop. */
+void hb_beat(struct hb *hb, uint64_t now_ns, const char *fmt, ...)
+    __attribute__((format(printf, 3, 4)));
 
 /* true while heartbeats are being written. */
 bool hb_on(const struct hb *hb);
