@@ -78,6 +78,8 @@ RUNNER=${RUNNER:-}
 root=$(mktemp -d "${TMPDIR:-/tmp}/plant-sup-XXXXXX")
 d="$root/d"; mkdir -p "$d"
 log="$root/supervisor.err"
+# plantweb's port: each supervisor run below gets its own (--web-port), never the real 8370
+wbase=$(( 30000 + $$ % 10000 ))
 sup=""; sups=""; kids=""
 # Restarted children have pids we never saw: kill each supervisor's children, then the rest.
 cleanup() {
@@ -92,7 +94,7 @@ alive() { kill -0 "$1" 2>/dev/null; }
 # pid of a child, from the supervisor's "started NAME pid N" line
 child_pid() { sed -n "s/.*\[supervisor\] started $1 pid \([0-9]*\)\$/\1/p" "$log" | tail -n 1; }
 
-$RUNNER "$BIN/supervisor" -d "$d" --sim 2>"$log" &
+$RUNNER "$BIN/supervisor" -d "$d" --sim --web-port $((wbase + 1)) 2>"$log" &
 sup=$!; sups="$sups $sup"
 wait_until 10 '[ -S "$d/pumpd.sock" ] && [ -S "$d/hub.sock" ]' || fail "pumpd and hub did not start"
 pp=$(child_pid pumpd); hp=$(child_pid hub); sp=$(child_pid sampler)
@@ -105,7 +107,7 @@ alive "$sup" || fail "supervisor is not running"
 echo "1. pumpd and hub running under the supervisor: PASS"
 
 stamp='[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}'
-bad=$(grep -Evc "^$stamp \[(supervisor|pumpd|hub|sampler)\] " "$log" || true)
+bad=$(grep -Evc "^$stamp \[(supervisor|pumpd|hub|sampler|plantweb)\] " "$log" || true)
 [ "$bad" -eq 0 ] || fail "$bad line(s) without the '<time> [name] ' prefix"
 grep -Eq "^$stamp \[pumpd\] pumpd: pid $pp," "$log" || fail "pumpd's own stderr not relayed"
 grep -Eq "^$stamp \[hub\] hub: log " "$log" || fail "hub's own stderr not relayed"
@@ -152,7 +154,7 @@ echo "5. SIGTERM: children stopped cleanly, supervisor exit 0, relay OFF: PASS"
 grace_ms=3000 # CFG_STOP_GRACE_MS
 d2="$root/d2"; mkdir -p "$d2"
 log="$root/supervisor2.err"   # child_pid and fail() use $log
-$RUNNER "$BIN/supervisor" -d "$d2" --sim 2>"$log" &
+$RUNNER "$BIN/supervisor" -d "$d2" --sim --web-port $((wbase + 2)) 2>"$log" &
 sup=$!; sups="$sups $sup"
 wait_until 10 '[ -S "$d2/pumpd.sock" ] && [ -S "$d2/hub.sock" ]' || fail "second run: pumpd and hub did not start"
 pp=$(child_pid pumpd); hp=$(child_pid hub); sp=$(child_pid sampler)
@@ -174,7 +176,7 @@ echo "6. frozen hub SIGKILLed after the grace period, supervisor exit 0 after $m
 min_ms=100 # CFG_TEST_BACKOFF_MIN_MS (-t)
 d3="$root/d3"; mkdir -p "$d3"
 log="$root/supervisor3.err"
-$RUNNER "$BIN/supervisor" -t -d "$d3" --sim 2>"$log" &
+$RUNNER "$BIN/supervisor" -t -d "$d3" --sim --web-port $((wbase + 3)) 2>"$log" &
 sup=$!; sups="$sups $sup"
 wait_until 10 '[ -S "$d3/pumpd.sock" ] && [ -S "$d3/hub.sock" ]' || fail "restart run: pumpd and hub did not start"
 grep -q "TEST TIMINGS (-t)" "$log" || fail "-t did not log its TEST TIMINGS line"
@@ -250,11 +252,11 @@ else
     echo "10. SIGTERM came ${into} ms into the $max_ms ms wait (too late to land in it): cancel NOT checked; nothing started after SIGTERM, exit 0: PASS"
 fi
 bin="$root/bin"; mkdir -p "$bin"
-cp "$BIN/supervisor" "$BIN/pumpd" "$BIN/hub" "$BIN/sampler" "$bin/"
+cp "$BIN/supervisor" "$BIN/pumpd" "$BIN/hub" "$BIN/sampler" "$BIN/plantweb" "$bin/"
 chmod a-x "$bin/sampler"
 d4="$root/d4"; mkdir -p "$d4"
 log="$root/supervisor4.err"
-$RUNNER "$bin/supervisor" -t -d "$d4" --sim 2>"$log" &
+$RUNNER "$bin/supervisor" -t -d "$d4" --sim --web-port $((wbase + 4)) 2>"$log" &
 sup=$!; sups="$sups $sup"
 execfail() { grep -c "\[supervisor\] sampler (pid [0-9]*) exited 127 (exec failed); restart #" "$log" || true; }
 wait_until 10 '[ "$(execfail)" -ge 3 ]' || fail "sampler exec failure not retried 3 times"
@@ -274,7 +276,7 @@ echo "11. sampler not executable: exit 127, retried after ${ed}ms, others still 
 
 d5="$root/d 5 [order]"; mkdir -p "$d5"
 log="$root/supervisor5.err"
-$RUNNER "$BIN/supervisor" -t -d "$d5" --sim 2>"$log" &
+$RUNNER "$BIN/supervisor" -t -d "$d5" --sim --web-port $((wbase + 5)) 2>"$log" &
 sup=$!; sups="$sups $sup"
 wait_until 10 'grep -q "\[supervisor\] started sampler pid" "$log"' || fail "order run: sampler never started"
 # line number of the first line containing $1 (fixed string); empty if none
@@ -314,10 +316,10 @@ wait_until 5 '[ -S "$d6/pumpd.sock" ]' || fail "stale run: the first pumpd never
 kill -9 "$p0"; wait "$p0" 2>/dev/null || true
 [ -S "$d6/pumpd.sock" ] || fail "stale run: no stale pumpd.sock left after kill -9"
 bin6="$root/bin6"; mkdir -p "$bin6"
-cp "$BIN/supervisor" "$BIN/hub" "$BIN/sampler" "$bin6/"
+cp "$BIN/supervisor" "$BIN/hub" "$BIN/sampler" "$BIN/plantweb" "$bin6/"
 printf '#!/bin/sh\nsleep 1.5\nexec "%s/pumpd" "$@"\n' "$real" >"$bin6/pumpd"; chmod +x "$bin6/pumpd"
 log="$root/supervisor6.err"
-$RUNNER "$bin6/supervisor" -t -d "$d6" --sim 2>"$log" &
+$RUNNER "$bin6/supervisor" -t -d "$d6" --sim --web-port $((wbase + 6)) 2>"$log" &
 sup=$!; sups="$sups $sup"
 wait_until 10 'grep -q "\[supervisor\] started hub pid" "$log"' || fail "stale run: hub never started"
 wait_until 5 '[ -n "$(at "listening on $d6/pumpd.sock")" ]' || fail "stale run: the real pumpd never logged that it listens"
@@ -334,13 +336,13 @@ echo "13. stale pumpd.sock: hub started ${early} ms after pumpd (stand-in waits 
 
 start_wait_ms=1000 # CFG_TEST_START_WAIT_MS (-t)
 bin7="$root/bin7"; mkdir -p "$bin7"
-cp "$BIN/supervisor" "$BIN/hub" "$BIN/sampler" "$bin7/"
+cp "$BIN/supervisor" "$BIN/hub" "$BIN/sampler" "$BIN/plantweb" "$bin7/"
 # alive (it writes heartbeats on fd 3, the --heartbeat-fd the supervisor passes) but never binds
 printf '#!/bin/sh\ni=0\nwhile :; do i=$((i + 1)); echo "tick $i" >&2; echo "pumpd tick $i" >&3; sleep 0.2; done\n' >"$bin7/pumpd"
 chmod +x "$bin7/pumpd"
 d7="$root/d7"; mkdir -p "$d7"
 log="$root/supervisor7.err"
-$RUNNER "$bin7/supervisor" -t -d "$d7" --sim 2>"$log" &
+$RUNNER "$bin7/supervisor" -t -d "$d7" --sim --web-port $((wbase + 7)) 2>"$log" &
 sup=$!; sups="$sups $sup"
 timeout_line() { grep -F "[supervisor] $d7/pumpd.sock not ready after " "$log" || true; }
 wait_until 5 '[ -n "$(timeout_line)" ]' || fail "missing-socket run: no 'not ready' line"
@@ -360,7 +362,7 @@ echo "14. pumpd.sock never appears: timeout logged once after ${waited} ms, $(ti
 
 d8="$root/d8"; mkdir -p "$d8"
 log="$root/supervisor8.err"
-$RUNNER "$bin7/supervisor" -t -d "$d8" --sim 2>"$log" &
+$RUNNER "$bin7/supervisor" -t -d "$d8" --sim --web-port $((wbase + 8)) 2>"$log" &
 sup=$!; sups="$sups $sup"
 wait_until 5 'grep -q "\[pumpd\] tick 2\$" "$log"' || fail "wait-SIGTERM run: stand-in pumpd not running"
 pp=$(child_pid pumpd); kids="$kids $pp"
@@ -381,7 +383,7 @@ echo "15. SIGTERM during the start wait: hub and sampler never started, nothing 
 hb_timeout=2000 # CFG_TEST_HEARTBEAT_TIMEOUT_MS (-t)
 d9="$root/d9"; mkdir -p "$d9"
 log="$root/supervisor9.err"
-$RUNNER "$BIN/supervisor" -t -d "$d9" --sim 2>"$log" &
+$RUNNER "$BIN/supervisor" -t -d "$d9" --sim --web-port $((wbase + 9)) 2>"$log" &
 sup=$!; sups="$sups $sup"
 # pipe write ends the supervisor holds (O_WRONLY in /proc/PID/fdinfo flags, octal; below fd
 # 1000: valgrind keeps its own pipes up there)
@@ -429,11 +431,11 @@ echo "16. SIGSTOPped hub: HUNG after ${silent} ms without a heartbeat, back ${ba
 
 hb_startup=4000 # CFG_TEST_HEARTBEAT_STARTUP_MS (-t)
 bin10="$root/bin10"; mkdir -p "$bin10"
-cp "$BIN/supervisor" "$BIN/pumpd" "$BIN/hub" "$bin10/"
+cp "$BIN/supervisor" "$BIN/pumpd" "$BIN/hub" "$BIN/plantweb" "$bin10/"
 printf '#!/bin/sh\nexec sleep 1000\n' >"$bin10/sampler"; chmod +x "$bin10/sampler"
 d10="$root/d10"; mkdir -p "$d10"
 log="$root/supervisor10.err"
-$RUNNER "$bin10/supervisor" -t -d "$d10" --sim 2>"$log" &
+$RUNNER "$bin10/supervisor" -t -d "$d10" --sim --web-port $((wbase + 10)) 2>"$log" &
 sup=$!; sups="$sups $sup"
 wait_until 5 'grep -q "\[supervisor\] started sampler pid" "$log"' || fail "never-beats run: sampler not started"
 s1=$(child_pid sampler); kids="$kids $s1"
@@ -454,7 +456,7 @@ echo "17. sampler that never beats: killed after ${silent} ms (startup timeout $
 printf '#!/bin/sh\nsleep 3\nwhile :; do echo "sampler slow" >&3; sleep 0.5; done\n' >"$bin10/sampler"
 d11="$root/d11"; mkdir -p "$d11"
 log="$root/supervisor11.err"
-$RUNNER "$bin10/supervisor" -t -d "$d11" --sim 2>"$log" &
+$RUNNER "$bin10/supervisor" -t -d "$d11" --sim --web-port $((wbase + 11)) 2>"$log" &
 sup=$!; sups="$sups $sup"
 wait_until 5 'grep -q "\[supervisor\] started sampler pid" "$log"' || fail "slow-start run: sampler not started"
 s1=$(child_pid sampler); kids="$kids $s1"
@@ -475,7 +477,7 @@ grep -q "kind=start pid=[0-9]* backend=sim test_timings=0 rev=$want_rev dir=$d\$
 d12="$root/d 12"; mkdir -p "$d12"
 log="$root/supervisor12.err"
 soak="$d12/plant.log"
-$RUNNER "$BIN/supervisor" -t -d "$d12" --sim 2>"$log" &
+$RUNNER "$BIN/supervisor" -t -d "$d12" --sim --web-port $((wbase + 12)) 2>"$log" &
 sup=$!; sups="$sups $sup"
 statuses() { grep -c "kind=status name=$1 " "$soak" 2>/dev/null || true; }
 wait_until 10 '[ "$(statuses supervisor)" -ge 3 ] && [ "$(statuses hub)" -ge 3 ]' || fail "soak run: fewer than 3 status rounds in plant.log"
@@ -513,7 +515,7 @@ echo "19. plant.log: start line (test_timings=1 rev=$want_rev; 0 without -t), $(
 d13="$root/d13"; mkdir -p "$d13"
 ln -s /dev/full "$d13/plant.log"
 log="$root/supervisor13.err"
-$RUNNER "$BIN/supervisor" -t -d "$d13" --sim 2>"$log" &
+$RUNNER "$BIN/supervisor" -t -d "$d13" --sim --web-port $((wbase + 13)) 2>"$log" &
 sup=$!; sups="$sups $sup"
 wait_until 5 'grep -q "soak log .* write failed" "$log"' || fail "/dev/full run: no 'write failed' line on stderr"
 sleep 3 # three more status rounds that would fail
@@ -529,7 +531,7 @@ echo "20. plant.log on /dev/full: one stderr line ($(grep -E 'soak log .*write f
 
 d14="$root/plant data" # not created yet (like ~/plant-data on a fresh Pi)
 log="$root/supervisor14.err"
-$RUNNER "$BIN/supervisor" -t -d "$d14" --sim 2>"$log" &
+$RUNNER "$BIN/supervisor" -t -d "$d14" --sim --web-port $((wbase + 14)) 2>"$log" &
 sup=$!; sups="$sups $sup"
 wait_until 10 '[ "$(grep -c "kind=status name=supervisor " "$d14/plant.log" 2>/dev/null || true)" -ge 1 ]' ||
     fail "new data dir: no status line in plant.log"

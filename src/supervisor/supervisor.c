@@ -1,9 +1,11 @@
 /* supervisor (owner: Jim): mechanism E.
  *
- *   supervisor [-d DIR] [-t] --sim
+ *   supervisor [-d DIR] [-t] [--web-port N] --sim
  *
  * --sim is required: it is passed to pumpd, whose SIMULATED relay is the only backend so far.
  * DIR defaults to ~/plant-data and is passed to every child as -d DIR.
+ * Children, started in this order: pumpd, hub, sampler, plantweb (the read-only status page, on
+ * port N, default CFG_WEB_PORT).
  * -t is for TESTS ONLY: short restart backoff, start wait and heartbeat timeouts (CFG_TEST_* in
  * config.h).
  *
@@ -13,7 +15,8 @@
  * here. SIMULATED only; the hub still runs its own simulated pump until it switches to pumpd.
  *
  * A child that exits is restarted after a backoff delay (src/supervisor/backoff.c): 1 s,
- * doubling to 60 s, back to 1 s after a child has run CFG_STABLE_UPTIME_MS. No heartbeats yet.
+ * doubling to 60 s, back to 1 s after a child has run CFG_STABLE_UPTIME_MS. A child that stops
+ * sending heartbeats is killed and restarted the same way (watchdog()).
  *
  * Logging: each child's stderr is a pipe to the supervisor, which writes every line on its own
  * stderr as "<local time to the ms> [<child>] <line>"; its own lines use [supervisor]. The time
@@ -41,6 +44,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/signalfd.h>
 #include <sys/stat.h>
@@ -87,7 +91,9 @@ static int64_t stop_deadline_ms;
 #define HB_CHILD_FD_STR "3"
 
 /* The children, started in this order: pumpd first, so the relay is OFF before the hub runs
- * (docs/pumpd.md, "Start order"). "DIR" in args stands for the data dir.
+ * (docs/pumpd.md, "Start order"); plantweb, the read-only status page (docs/plantweb.md), last:
+ * it needs no socket and nothing needs it. "DIR" in args stands for the data dir, "PORT" for
+ * plantweb's TCP port (--web-port, default CFG_WEB_PORT).
  * Only the FIRST start is ordered: a child's first start waits until the socket it names in
  * waits_for (bound by the child before it) is ready. A restart never waits, and a child dying
  * never restarts another: the hub reconnects to a restarted pumpd by itself (docs/pumpd.md). */
@@ -116,6 +122,8 @@ struct child {
     struct backoff bo;     /* its restart delays */
 };
 
+static char web_port[8]; /* plantweb's port, as its -p argument */
+
 static struct child kids[] = {
     {.name = "pumpd", .args = {"--sim", "-d", "DIR", "--heartbeat-fd", HB_CHILD_FD_STR},
      .err_fd = -1, .hb_fd = -1},
@@ -123,6 +131,8 @@ static struct child kids[] = {
      .need_listen = true /* seqpacket */, .err_fd = -1, .hb_fd = -1},
     {.name = "sampler", .args = {"-d", "DIR", "--heartbeat-fd", HB_CHILD_FD_STR}, .waits_for = CFG_SOCK_FILE,
      .need_listen = false /* datagram: bound is ready */, .err_fd = -1, .hb_fd = -1},
+    {.name = "plantweb", .args = {"-d", "DIR", "--heartbeat-fd", HB_CHILD_FD_STR, "-p", "PORT"},
+     .err_fd = -1, .hb_fd = -1},
 };
 #define NKIDS (sizeof kids / sizeof kids[0])
 
@@ -203,7 +213,9 @@ static int setup_children(void)
         size_t a = 0;
         c->argv[a++] = c->path;
         for (size_t j = 0; c->args[j]; j++)
-            c->argv[a++] = strcmp(c->args[j], "DIR") == 0 ? dir : (char *)c->args[j];
+            c->argv[a++] = strcmp(c->args[j], "DIR") == 0    ? dir
+                           : strcmp(c->args[j], "PORT") == 0 ? web_port
+                                                             : (char *)c->args[j];
         c->argv[a] = NULL;
         if (c->waits_for) {
             /* pumpd and the hub bind "%s/%s" with the same DIR string */
@@ -740,13 +752,14 @@ static void kill_rest(void)
 
 static int usage(void)
 {
-    fprintf(stderr, "usage: supervisor [-d DIR] [-t] --sim\n"
+    fprintf(stderr, "usage: supervisor [-d DIR] [-t] [--web-port N] --sim\n"
                     "  --sim   required: pumpd uses its SIMULATED relay (the only backend so far)\n"
                     "  -d DIR  data dir passed to every child (default ~/plant-data)\n"
+                    "  --web-port N  plantweb's port (default %d)\n"
                     "  -t      TESTS ONLY: short restart backoff (%d ms -> %d ms, reset after %d ms),\n"
                     "          heartbeat timeout %d ms (%d ms before the first), soak log status\n"
                     "          every %d ms; never for a real run\n",
-            CFG_TEST_BACKOFF_MIN_MS, CFG_TEST_BACKOFF_MAX_MS, CFG_TEST_STABLE_UPTIME_MS,
+            CFG_WEB_PORT, CFG_TEST_BACKOFF_MIN_MS, CFG_TEST_BACKOFF_MAX_MS, CFG_TEST_STABLE_UPTIME_MS,
             CFG_TEST_HEARTBEAT_TIMEOUT_MS, CFG_TEST_HEARTBEAT_STARTUP_MS, CFG_TEST_STATUS_PERIOD_MS);
     return EXIT_USAGE;
 }
@@ -754,6 +767,7 @@ static int usage(void)
 int main(int argc, char **argv)
 {
     bool sim = false;
+    snprintf(web_port, sizeof web_port, "%d", CFG_WEB_PORT);
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--sim") == 0)
             sim = true;
@@ -766,6 +780,13 @@ int main(int argc, char **argv)
             hb_startup_ms = CFG_TEST_HEARTBEAT_STARTUP_MS;
             hb_timeout_ms = CFG_TEST_HEARTBEAT_TIMEOUT_MS;
             status_period_ms = CFG_TEST_STATUS_PERIOD_MS;
+        } else if (strcmp(argv[i], "--web-port") == 0 && i + 1 < argc) {
+            char *end;
+            errno = 0;
+            long v = strtol(argv[++i], &end, 10);
+            if (errno || end == argv[i] || *end || v < 1 || v > 65535)
+                return usage();
+            snprintf(web_port, sizeof web_port, "%ld", v);
         } else if (strcmp(argv[i], "-d") == 0 && i + 1 < argc) {
             int n = snprintf(dir, sizeof dir, "%s", argv[++i]);
             if (n <= 0 || (size_t)n >= sizeof dir)
