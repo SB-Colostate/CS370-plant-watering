@@ -61,9 +61,10 @@ static char dir[PATH_MAX];
 static uint32_t backoff_min_ms = CFG_BACKOFF_MIN_MS;
 static uint32_t backoff_max_ms = CFG_BACKOFF_MAX_MS;
 static uint32_t stable_uptime_ms = CFG_STABLE_UPTIME_MS;
-/* Heartbeat watchdog: no first heartbeat within hb_startup_ms of a start, and the child is
- * killed as HUNG. */
+/* Heartbeat watchdog: no first heartbeat within hb_startup_ms of a start, or no heartbeat for
+ * hb_timeout_ms after that, and the child is killed as HUNG. */
 static uint32_t hb_startup_ms = CFG_HEARTBEAT_STARTUP_MS;
+static uint32_t hb_timeout_ms = CFG_HEARTBEAT_TIMEOUT_MS;
 /* How long a first start waits for a socket before it says so (it keeps waiting). */
 static uint32_t start_wait_ms = CFG_START_WAIT_MS;
 
@@ -436,23 +437,30 @@ static int poll_timeout(int64_t now, bool stopping_now, int64_t stop_deadline)
     return due <= now ? 0 : (int)(due - now);
 }
 
-/* When child c is due its first heartbeat: hb_startup_ms after its start. INT64_MAX once it
- * has sent one. */
+/* When child c is due a heartbeat: hb_startup_ms after its start until its first one (the
+ * hub's first one comes only after its log replay), then hb_timeout_ms after the last one. */
 static int64_t hb_deadline(const struct child *c)
 {
-    return c->hb_last_ms ? INT64_MAX : c->started_ms + hb_startup_ms;
+    return c->hb_last_ms ? c->hb_last_ms + hb_timeout_ms : c->started_ms + hb_startup_ms;
 }
 
 /* SIGKILL every running child that missed its heartbeat deadline. The kill is reaped like any
- * other exit, so the restart backoff handles it. Not called while stopping. */
+ * other exit, so the restart backoff handles it. The log line carries the last heartbeat and
+ * how long ago it came, so a kill can be told apart from a slow but working child (e.g. the
+ * hub's max_sync_us climbing on a slow SD card). Not called while stopping. */
 static void watchdog(int64_t now)
 {
     for (size_t i = 0; i < NKIDS; i++) {
         struct child *c = &kids[i];
         if (c->pid <= 0 || c->hung || now < hb_deadline(c))
             continue;
-        sup_log("%s HUNG (no heartbeat for %lld ms) -> SIGKILL; no heartbeat since it started",
-                c->name, (long long)(now - c->started_ms));
+        if (c->hb_last_ms)
+            sup_log("%s HUNG (no heartbeat for %lld ms) -> SIGKILL; last heartbeat %lld ms ago: %s",
+                    c->name, (long long)(now - c->hb_last_ms), (long long)(now - c->hb_last_ms),
+                    c->hb_last);
+        else
+            sup_log("%s HUNG (no heartbeat for %lld ms) -> SIGKILL; no heartbeat since it started",
+                    c->name, (long long)(now - c->started_ms));
         kill(c->pid, SIGKILL);
         c->hung = true;
     }
