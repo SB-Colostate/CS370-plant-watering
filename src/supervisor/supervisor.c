@@ -60,6 +60,8 @@ static char dir[PATH_MAX];
 static uint32_t backoff_min_ms = CFG_BACKOFF_MIN_MS;
 static uint32_t backoff_max_ms = CFG_BACKOFF_MAX_MS;
 static uint32_t stable_uptime_ms = CFG_STABLE_UPTIME_MS;
+/* How long a first start waits for a socket before it says so (it keeps waiting). */
+static uint32_t start_wait_ms = CFG_START_WAIT_MS;
 
 /* Set by SIGTERM/SIGINT (or a startup failure). From then on nothing is (re)started. */
 static bool stopping;
@@ -372,6 +374,7 @@ static void start_due(int64_t now)
 /* How many children have had their first start, in table order (pumpd, hub, sampler). */
 static size_t first_started;
 static int64_t wait_since_ms; /* when the wait for the next child's socket began */
+static bool wait_logged;      /* the "not ready" line for this wait has been written */
 
 /* First start of the next children in table order, each once the socket it waits for is ready.
  * Never blocks: if a socket isn't ready, it returns and the loop checks again within
@@ -384,8 +387,18 @@ static int start_in_order(void)
         if (c->waits_for) {
             /* /proc/net/unix (sockready.c): a socket file left by an earlier run has no
              * entry, and nothing connects, so pumpd's one connection slot is never taken. */
-            if (!sock_ready(c->wait_path, c->need_listen))
+            if (!sock_ready(c->wait_path, c->need_listen)) {
+                /* Too long: say so once, but keep waiting. Starting c anyway would break the
+                 * order (the hub can't water without pumpd); exiting would leave nothing
+                 * running. The child before it is still supervised and restarted as usual. */
+                int64_t waited = now_ms() - wait_since_ms;
+                if (!wait_logged && waited >= start_wait_ms) {
+                    sup_log("%s not ready after %lld ms: %s not started; still waiting",
+                            c->wait_path, (long long)waited, c->name);
+                    wait_logged = true;
+                }
                 return 0;
+            }
             sup_log("%s ready after %lld ms; starting %s", c->waits_for,
                     (long long)(now_ms() - wait_since_ms), c->name);
         }
@@ -393,6 +406,7 @@ static int start_in_order(void)
             return -1;
         first_started++;
         wait_since_ms = now_ms();
+        wait_logged = false;
     }
     return 0;
 }
@@ -477,6 +491,7 @@ int main(int argc, char **argv)
             backoff_min_ms = CFG_TEST_BACKOFF_MIN_MS;
             backoff_max_ms = CFG_TEST_BACKOFF_MAX_MS;
             stable_uptime_ms = CFG_TEST_STABLE_UPTIME_MS;
+            start_wait_ms = CFG_TEST_START_WAIT_MS;
         } else if (strcmp(argv[i], "-d") == 0 && i + 1 < argc) {
             int n = snprintf(dir, sizeof dir, "%s", argv[++i]);
             if (n <= 0 || (size_t)n >= sizeof dir)
@@ -493,8 +508,9 @@ int main(int argc, char **argv)
     if (setup_children() < 0)
         return EXIT_SYSERR;
     if (backoff_min_ms != CFG_BACKOFF_MIN_MS)
-        sup_log("TEST TIMINGS (-t): restart backoff %u ms -> %u ms, reset after %u ms; TESTS ONLY",
-                backoff_min_ms, backoff_max_ms, stable_uptime_ms);
+        sup_log("TEST TIMINGS (-t): restart backoff %u ms -> %u ms, reset after %u ms, "
+                "start wait %u ms; TESTS ONLY",
+                backoff_min_ms, backoff_max_ms, stable_uptime_ms, start_wait_ms);
 
     /* Block these before the first fork so none is missed; they are read from sfd. */
     sigset_t mask;
