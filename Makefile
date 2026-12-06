@@ -39,7 +39,7 @@ TESTS   = $(BIN)/test_smoke $(BIN)/test_record $(BIN)/test_store $(BIN)/test_par
 HELPERS = $(BIN)/mklog $(BIN)/mkevents $(BIN)/fakeuno $(BIN)/pumpcli $(BIN)/hubmsg $(BIN)/fakehub
 SCRIPTS = tests/it_plantctl.sh tests/it_pipeline.sh tests/it_plantctl_events.sh tests/it_engine.sh \
           tests/it_pumpd.sh tests/it_plantctl_ack.sh tests/it_supervisor.sh \
-          tests/it_hub_heartbeat.sh
+          tests/it_hub_heartbeat.sh tests/it_sampler_heartbeat.sh
 
 .PHONY: all test asan clean eval
 
