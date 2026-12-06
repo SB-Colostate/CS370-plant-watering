@@ -52,8 +52,10 @@
 # 16. SIGSTOP the hub: logged "hub HUNG (no heartbeat for N ms) -> SIGKILL; last heartbeat N ms
 #     ago: hub pid=<its pid> ..." with N from 2000 to 2500, killed by SIGKILL and restarted within
 #     2000 + 1000 ms of the SIGSTOP; the new hub isn't killed. No heartbeat line reaches the
-#     stderr log, and the supervisor never holds more than 2 pipes per child while the sampler
-#     keeps being restarted (a write end left open would add one per start).
+#     stderr log, and while the sampler keeps being restarted the supervisor never holds more than
+#     2 pipe write ends: the stderr and heartbeat write ends of a child being started, until fork
+#     returns (a write end left open would add one per start). Not a count of all pipes: under
+#     valgrind a slow fork is often caught in the middle of a restart (seen: 7 and 8 pipes).
 # 17. a sampler that never writes a heartbeat (stand-in) is killed after the 4000 ms startup
 #     timeout ("no heartbeat since it started", N from 4000 to 4500), not after 2000 ms
 # 18. a slow sampler that first beats after 3 s (past the 2000 ms steady timeout, inside the
@@ -370,10 +372,19 @@ d9="$root/d9"; mkdir -p "$d9"
 log="$root/supervisor9.err"
 $RUNNER "$BIN/supervisor" -t -d "$d9" --sim 2>"$log" &
 sup=$!; sups="$sups $sup"
-# pipes the supervisor holds (below fd 1000: valgrind keeps its own pipes up there)
-sup_pipes() { n=0; for f in /proc/"$sup"/fd/*; do i=${f##*/}; [ "$i" -lt 1000 ] || continue; case $(readlink "$f" 2>/dev/null) in pipe:*) n=$((n + 1)) ;; esac; done; echo $n; }
-max_pipes=0
-note_pipes() { p=$(sup_pipes); [ "$p" -gt "$max_pipes" ] && max_pipes=$p; return 0; }
+# pipe write ends the supervisor holds (O_WRONLY in /proc/PID/fdinfo flags, octal; below fd
+# 1000: valgrind keeps its own pipes up there)
+sup_writers() {
+    n=0
+    for f in /proc/"$sup"/fd/*; do
+        i=${f##*/}; [ "$i" -lt 1000 ] || continue
+        case $(readlink "$f" 2>/dev/null) in pipe:*) ;; *) continue ;; esac
+        case $(sed -n 's/^flags:[[:space:]]*//p' /proc/"$sup"/fdinfo/"$i" 2>/dev/null) in *[15]) n=$((n + 1)) ;; esac
+    done
+    echo $n
+}
+max_writers=0
+note_pipes() { p=$(sup_writers); [ "$p" -gt "$max_writers" ] && max_writers=$p; return 0; }
 wait_until 10 'grep -q "\[hub\] hub: log " "$log"' || fail "watchdog run: hub did not start"
 hs=$(child_pid hub); kids="$kids $hs"
 sleep 1.5 # the hub's first heartbeats
@@ -398,12 +409,12 @@ for i in 1 2 3 4 5 6; do note_pipes; sleep 0.5; done
 alive "$h2" || fail "restarted hub (pid $h2) not running"
 [ "$(grep -c "\[supervisor\] hub HUNG" "$log")" -eq 1 ] || fail "the restarted hub was killed as HUNG too"
 grep -Eq "\[(pumpd|hub|sampler)\] (pumpd|hub|sampler) pid=[0-9]+ " "$log" && fail "a heartbeat line leaked into the stderr log"
-[ "$max_pipes" -le 6 ] || fail "supervisor held $max_pipes pipes (at most 2 per child expected): a pipe end leaks"
+[ "$max_writers" -le 2 ] || fail "supervisor held $max_writers pipe write ends (at most 2, during a start): a write end leaks"
 kill -TERM "$sup"
 wait_until 5 '! alive "$sup"' || fail "watchdog run: supervisor still running 5 s after SIGTERM"
 rc=0; wait "$sup" || rc=$?
 [ "$rc" -eq 0 ] || fail "watchdog run: supervisor exited $rc"
-echo "16. SIGSTOPped hub: HUNG after ${silent} ms without a heartbeat, back ${back} ms after the SIGSTOP; no heartbeat in the log; at most $max_pipes pipes held: PASS"
+echo "16. SIGSTOPped hub: HUNG after ${silent} ms without a heartbeat, back ${back} ms after the SIGSTOP; no heartbeat in the log; at most $max_writers pipe write ends held: PASS"
 
 hb_startup=4000 # CFG_TEST_HEARTBEAT_STARTUP_MS (-t)
 bin10="$root/bin10"; mkdir -p "$bin10"
