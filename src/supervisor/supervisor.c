@@ -93,7 +93,7 @@ struct child {
 static struct child kids[] = {
     {.name = "pumpd", .args = {"--sim", "-d", "DIR"}, .err_fd = -1},
     {.name = "hub", .args = {"-d", "DIR"}, .waits_for = PUMPD_SOCK_FILE, .err_fd = -1},
-    {.name = "sampler", .args = {"-d", "DIR"}, .err_fd = -1},
+    {.name = "sampler", .args = {"-d", "DIR"}, .waits_for = CFG_SOCK_FILE, .err_fd = -1},
 };
 #define NKIDS (sizeof kids / sizeof kids[0])
 
