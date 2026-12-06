@@ -73,9 +73,10 @@ systemctl --user status plant-supervisor --no-pager     # active (running)
 ```
 
 **Right after start (first minute):**
-1. All three children started, in order, and the pump is labeled SIMULATED:
+1. All four children started, in order (pumpd, hub, sampler, plantweb), and the pump is
+   labeled SIMULATED:
    ```
-   journalctl --user -u plant-supervisor --no-pager | grep -E 'started (pumpd|hub|sampler)|ready after|SIMULATED'
+   journalctl --user -u plant-supervisor --no-pager | grep -E 'started (pumpd|hub|sampler|plantweb)|ready after|SIMULATED'
    ```
 2. **Time to the hub's first heartbeat** (this replaces the UNMEASURED 30 s
    `CFG_HEARTBEAT_STARTUP_MS`). The hub sends its first heartbeat right after its log replay,
@@ -93,10 +94,10 @@ systemctl --user status plant-supervisor --no-pager     # active (running)
    `test_timings=1` means `-t` was used: that run doesn't count.
 
 **After 3 minutes:**
-4. A status round every minute, one line each for pumpd, hub, sampler and supervisor:
+4. A status round every minute, one line each for pumpd, hub, sampler, plantweb and supervisor:
    ```
    grep -c 'kind=status name=supervisor ' ~/plant-data/plant.log     # about one per minute so far
-   tail -n 4 ~/plant-data/plant.log
+   tail -n 5 ~/plant-data/plant.log
    ```
    Each line has `running=1`, an `rss_kb` above 0 and, for the children, a heartbeat after `hb=`.
    For the sampler, `frames_ok` should rise between rounds and `send_drops` stay 0.
@@ -104,11 +105,22 @@ systemctl --user status plant-supervisor --no-pager     # active (running)
    ```
    grep -E 'kind=(hung|exit|restart)' ~/plant-data/plant.log      # expect no output
    ```
-6. The hub is logging and the engine is running:
+6. The hub is logging and the engine is running, and the status page says the same:
    ```
    build/bin/plantctl status
    build/bin/plantctl tail 10
+   hostname -I                  # the Pi's address(es)
    ```
+   Open `http://<the Pi's address>:8370/` on a **phone** and on a **laptop** (on the same
+   network as the Pi). On both, check it against `plantctl status` (docs/plantweb.md says what
+   each part means):
+   - soil and tank: the same values (they change every second, so close, not exact), not grey;
+   - lockout: none on both, or the same reason;
+   - the banner, and the line under it (write it down);
+   - processes: pumpd, hub, sampler and plantweb all running;
+   - the footer says pump SIMULATED and the time updates every 5 s.
+
+   If it doesn't load: see section 8.
 
 **Fault spot-check (practice only, never during the soak):**
 7. Kill the hub and watch it come back:
@@ -163,13 +175,18 @@ If anything in 1-9 didn't look as described, see section 8 before starting the s
 4. Check-ins (about every 12 h; read-only):
    ```
    systemctl --user is-active plant-supervisor
-   tail -n 4 ~/plant-data/plant.log
+   tail -n 5 ~/plant-data/plant.log
    grep -cE 'kind=(hung|exit|restart)' ~/plant-data/plant.log
+   curl -s -o /dev/null -w '%{http_code}\n' localhost:8370/     # 200: the status page is up
    ```
-   Note the time and anything odd. Don't fix things mid-run unless the hardware is at risk: a
+   Also look at the page from the phone: what the banner says, and whether every process row
+   is running. Note the time and anything odd. Don't fix things mid-run unless the hardware is at risk: a
    fix restarts the clock.
-5. After 48 h, stop it and check it stopped cleanly (as in practice step 9):
+5. After 48 h, save the status page (plantweb stops with the supervisor, and
+   `tools/soak_collect.sh` falls back to this copy), then stop it and check it stopped cleanly
+   (as in practice step 9):
    ```
+   curl -s localhost:8370/ > ~/plant-page.html
    date; systemctl --user stop plant-supervisor
    journalctl --user -u plant-supervisor --no-pager | tail -n 8
    ```
@@ -182,8 +199,10 @@ tools/soak_collect.sh
 ```
 It only reads: it never changes anything in `~/plant-data`. It copies everything into
 `cs370_plant_feeder/docs/evidence/soak-<date>/` (it refuses to overwrite a folder that exists):
-`plant.log`, `plant.plog`, `plantctl status` and `plantctl tail` output, the unit's journal, the
-commit and `git status`, and `uname`, uptime and free disk. Its last lines say what it wrote.
+`plant.log`, `plant.plog`, `plantctl status` and `plantctl tail` output, the status page
+(`page.html`: the live page if plantweb still runs, otherwise `~/plant-page.html` from step 6.5;
+`page-source.txt` says which), the unit's journal, the commit and `git status`, and `uname`,
+uptime and free disk. Its last lines say what it wrote.
 
 Before committing anything from that folder:
 - **Read the files.** The repo is public. Paths in `plant.log` and the journal show your username
@@ -249,3 +268,19 @@ heartbeat only after replaying the whole log, and the supervisor allows
 - **Only the start line:** status lines come once a minute; wait a minute.
 - **It didn't come back after a reboot:** check `loginctl show-user "$USER" -p Linger` says
   `Linger=yes` (step 4) and `systemctl --user is-enabled plant-supervisor` says `enabled`.
+
+### The status page doesn't load
+- **On the Pi itself:** `curl -s localhost:8370/ | head -n 3`. If that prints HTML, plantweb is
+  fine and the problem is the network between the phone and the Pi: the phone must be on the
+  same network, and some Wi-Fi networks (guest networks, campus Wi-Fi) don't let devices reach
+  each other. Write down which network it was.
+- **Nothing on the Pi either:** plantweb's own lines are in the journal:
+  ```
+  journalctl --user -u plant-supervisor --no-pager | grep -E '\[plantweb\]|plantweb \(pid' | tail -n 5
+  ```
+  `listen on port 8370: Address already in use` means something else holds the port (another
+  plantweb started by hand?): `ss -ltnp | grep 8370`. It is restarted with backoff, like any
+  child, so once the port is free it comes back by itself.
+- The page is **read-only**: it never changes anything, so whatever it shows, nothing is lost by
+  ignoring it. `plantctl status` is the reference if the two ever disagree (and that is a bug
+  to report).

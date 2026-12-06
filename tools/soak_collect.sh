@@ -2,9 +2,10 @@
 # soak_collect.sh: copy the evidence of a soak run into
 # cs370_plant_feeder/docs/evidence/soak-<date>/ (cs370_plant_feeder/docs/soak.md, step 7).
 #
-# READ-ONLY towards the data dir: it only copies files out of it (cp -p) and runs plantctl
-# status / tail, which use the store's read-only reader. It never runs git add or commit, and it
-# refuses to write into an evidence folder that already exists.
+# READ-ONLY towards the data dir: it only copies files out of it (cp -p), runs plantctl
+# status / tail, which use the store's read-only reader, and asks plantweb (read-only too) for
+# its page. It never runs git add or commit, and it refuses to write into an evidence folder that
+# already exists.
 #
 # plant.plog is copied too, but .gitignore keeps docs/evidence/soak-*/plant.plog out of git
 # (about 10 MB of binary, public repo): it goes to Canvas with the transcripts if needed.
@@ -61,6 +62,20 @@ if command -v journalctl >/dev/null 2>&1; then
     echo "(journalctl --user -u plant-supervisor exit $rc)" >>"$out/journal.txt"
 else
     echo "journalctl not found" >"$out/journal.txt"
+fi
+
+# The status page. plantweb runs only under the supervisor, so after the stop the page comes
+# from the copy saved at the end of the run (soak.md step 6.5). page-source.txt says which.
+web_port=8370 # CFG_WEB_PORT
+rc=0; curl -s -m 5 "http://localhost:$web_port/" >"$out/page.html" 2>/dev/null || rc=$?
+if [ "$rc" -eq 0 ] && [ -s "$out/page.html" ]; then
+    echo "page.html: the live page from localhost:$web_port at $(date)" >"$out/page-source.txt"
+elif [ -f "$HOME/plant-page.html" ]; then
+    cp -p "$HOME/plant-page.html" "$out/page.html"
+    echo "page.html: ~/plant-page.html, saved at the end of the run (live page not reachable: curl exit $rc)" >"$out/page-source.txt"
+else
+    rm -f "$out/page.html"
+    echo "no page.html: plantweb not reachable (curl exit $rc) and no ~/plant-page.html" >"$out/page-source.txt"
 fi
 
 # Which code, and the machine.
