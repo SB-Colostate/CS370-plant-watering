@@ -11,7 +11,8 @@
  * wired to go OFF when its pin isn't driven (docs/pumpd.md, "Signals and exit codes"), not code
  * here. SIMULATED only; the hub still runs its own simulated pump until it switches to pumpd.
  *
- * SKELETON: start, stop and logging only. No restarts and no heartbeats yet (next PRs).
+ * A child that exits is restarted after a backoff delay (src/supervisor/backoff.c): 1 s,
+ * doubling to 60 s, back to 1 s after a child has run CFG_STABLE_UPTIME_MS. No heartbeats yet.
  *
  * Logging: each child's stderr is a pipe to the supervisor, which writes every line on its own
  * stderr as "<local time to the ms> [<child>] <line>"; its own lines use [supervisor]. The time
@@ -26,7 +27,7 @@
  *
  * SIGTERM / SIGINT: SIGTERM to every child, keep printing their output and reaping them for up
  * to CFG_STOP_GRACE_MS, SIGKILL whatever is left, then exit 0.
- * Exit: 0 after a stop or once every child has exited; 1 bad arguments; 2 a system call failed
+ * Exit: 0 after a stop; 1 bad arguments; 2 a system call failed
  * at startup (the children already started are stopped the same way first).
  */
 #include <errno.h>
@@ -316,6 +317,27 @@ static int poll_timeout(int64_t now, bool stopping_now, int64_t stop_deadline)
     return due <= now ? 0 : (int)(due - now);
 }
 
+/* Restart every child whose backoff delay is over. */
+static void start_due(int64_t now)
+{
+    for (size_t i = 0; i < NKIDS; i++) {
+        struct child *c = &kids[i];
+        if (!c->restart_at_ms || now < c->restart_at_ms)
+            continue;
+        c->restart_at_ms = 0;
+        c->restarts++;
+        spawn(c);
+    }
+}
+
+static size_t pending_restarts(void)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < NKIDS; i++)
+        n += kids[i].restart_at_ms != 0;
+    return n;
+}
+
 static void signal_all(int sig)
 {
     for (size_t i = 0; i < NKIDS; i++)
@@ -428,8 +450,9 @@ int main(int argc, char **argv)
         }
     }
 
-    /* Copy the children's stderr and reap them as they exit, until none is left. */
-    while (reap() > 0) {
+    /* Copy the children's stderr, reap them as they exit and restart them after their backoff,
+     * until none is running or waiting to restart. */
+    while (reap() + pending_restarts() > 0) {
         if (stopping && stop_deadline_ms - now_ms() <= 0) {
             kill_rest();
             break;
@@ -462,10 +485,8 @@ int main(int argc, char **argv)
         for (nfds_t i = 1; i < n; i++)
             if (pfd[i].revents)
                 read_child(who[i]);
-        int64_t now = now_ms();
-        for (size_t i = 0; i < NKIDS; i++)
-            if (kids[i].restart_at_ms && now >= kids[i].restart_at_ms)
-                kids[i].restart_at_ms = 0; /* due; the restart itself is not wired in yet */
+        if (!stopping) /* never start anything while stopping */
+            start_due(now_ms());
         if (pfd[0].revents) { /* SIGCHLD needs nothing here: reap() at the top of the loop */
             struct signalfd_siginfo si;
             while (read(sfd, &si, sizeof si) == (ssize_t)sizeof si)
