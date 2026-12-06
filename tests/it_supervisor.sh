@@ -29,6 +29,11 @@
 #     bin/ with sampler not executable. execv fails (EACCES), the child exits 127 ("exec
 #     failed"), and it is retried with growing delays while pumpd and the hub keep running. Once
 #     sampler is executable again, the next attempt runs it.
+# Start order (first start only; readiness from /proc/net/unix):
+# 12. in a DIR with spaces and brackets, the log shows: started pumpd, pumpd's "listening on
+#     DIR/pumpd.sock", "pumpd.sock ready", started hub, the hub's first line, "hub.sock ready",
+#     started sampler, in that order, and nothing else started in between. The hub only starts
+#     if the supervisor found the exact path string pumpd bound, so this also checks the lookup.
 # Every wait is bounded, so a broken supervisor fails the test instead of hanging it.
 set -eu
 BIN=${BIN:?BIN not set}
@@ -225,4 +230,36 @@ wait_until 2 '! alive "$sup"' || fail "exec-failure run: supervisor still runnin
 rc=0; wait "$sup" || rc=$?
 [ "$rc" -eq 0 ] || fail "exec-failure run: supervisor exited $rc"
 echo "11. sampler not executable: exit 127, retried after ${ed}ms, others still up; ran once executable again: PASS"
+
+d5="$root/d 5 [order]"; mkdir -p "$d5"
+log="$root/supervisor5.err"
+$RUNNER "$BIN/supervisor" -t -d "$d5" --sim 2>"$log" &
+sup=$!; sups="$sups $sup"
+wait_until 10 'grep -q "\[supervisor\] started sampler pid" "$log"' || fail "order run: sampler never started"
+# line number of the first line containing $1 (fixed string); empty if none
+at() { grep -nF -- "$1" "$log" | head -n 1 | cut -d: -f1; }
+l1=$(at "[supervisor] started pumpd pid")
+l2=$(at "[pumpd] pumpd: pid $(child_pid pumpd), ")
+l2b=$(at "listening on $d5/pumpd.sock")
+l3=$(at "[supervisor] pumpd.sock ready after ")
+l4=$(at "[supervisor] started hub pid")
+l5=$(at "[hub] hub: log $d5/")
+l6=$(at "[supervisor] hub.sock ready after ")
+l7=$(at "[supervisor] started sampler pid")
+for v in "$l1" "$l2" "$l2b" "$l3" "$l4" "$l5" "$l6" "$l7"; do
+    [ -n "$v" ] || fail "order run: an expected line is missing (started/listening/ready)"
+done
+[ "$l2" -eq "$l2b" ] || fail "order run: pumpd's start line doesn't say it listens on $d5/pumpd.sock"
+[ "$l1" -lt "$l2" ] && [ "$l2" -lt "$l3" ] && [ "$l3" -lt "$l4" ] && [ "$l4" -lt "$l5" ] &&
+    [ "$l5" -lt "$l6" ] && [ "$l6" -lt "$l7" ] ||
+    fail "order run: out of order (lines $l1 $l2 $l3 $l4 $l5 $l6 $l7)"
+[ "$(grep -c '\[supervisor\] started hub pid' "$log")" -eq 1 ] || fail "order run: hub started more than once"
+w1=$(sed -n 's/.*\[supervisor\] pumpd\.sock ready after \([0-9]*\) ms; starting hub$/\1/p' "$log")
+w2=$(sed -n 's/.*\[supervisor\] hub\.sock ready after \([0-9]*\) ms; starting sampler$/\1/p' "$log")
+pp=$(child_pid pumpd); hp=$(child_pid hub); kids="$kids $pp $hp"
+kill -TERM "$sup"
+wait_until 5 '! alive "$sup"' || fail "order run: supervisor still running 5 s after SIGTERM"
+rc=0; wait "$sup" || rc=$?
+[ "$rc" -eq 0 ] || fail "order run: supervisor exited $rc"
+echo "12. in \"$d5\": pumpd listening -> hub started (waited ${w1} ms) -> hub.sock bound -> sampler started (waited ${w2} ms): PASS"
 echo "it_supervisor: PASS"
