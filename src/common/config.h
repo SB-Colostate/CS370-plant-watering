@@ -22,6 +22,7 @@
 #define CFG_SYNC_MAX_AGE_MS  10000
 
 /* Supervisor (mechanism E). DESIGN §2: backoff 1 s -> 60 s. UNMEASURED. */
+#define CFG_HEARTBEAT_PERIOD_MS  1000   /* each daemon writes one status line this often */
 #define CFG_HEARTBEAT_TIMEOUT_MS 5000
 #define CFG_BACKOFF_MIN_MS       1000
 #define CFG_BACKOFF_MAX_MS       60000
