@@ -15,6 +15,11 @@
  * or EINTR to worry about. A blocked mask survives execv, so each child restores the original
  * mask before exec; otherwise its own signal handlers would never run.
  * How each child exited is logged with the names in common/exitcodes.h, or the signal.
+ *
+ * SIGTERM / SIGINT: SIGTERM to every child, keep printing their output and reaping them for up
+ * to CFG_STOP_GRACE_MS, SIGKILL whatever is left, then exit 0.
+ * Exit: 0 after a stop or once every child has exited; 1 bad arguments; 2 a system call failed
+ * at startup (the children already started are stopped the same way first).
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -23,6 +28,7 @@
 #include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/signalfd.h>
@@ -31,6 +37,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "common/config.h"
 #include "common/exitcodes.h"
 #include "common/paths.h"
 
@@ -272,6 +279,53 @@ static void signal_all(int sig)
             kill(kids[i].pid, sig);
 }
 
+static int64_t now_ms(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+static bool stopping;
+static int64_t stop_deadline_ms;
+
+/* Ask every child to stop. The main loop SIGKILLs the rest at the deadline. */
+static void begin_stop(const char *why)
+{
+    if (stopping)
+        return;
+    stopping = true;
+    stop_deadline_ms = now_ms() + CFG_STOP_GRACE_MS;
+    sup_log("%s: SIGTERM to every child, SIGKILL after %d ms", why, CFG_STOP_GRACE_MS);
+    signal_all(SIGTERM);
+}
+
+/* SIGKILL every child still running, wait for each one, and print what it left in its pipe. */
+static void kill_rest(void)
+{
+    for (size_t i = 0; i < NKIDS; i++) {
+        if (kids[i].pid > 0) {
+            sup_log("%s (pid %ld) still running: SIGKILL", kids[i].name, (long)kids[i].pid);
+            kill(kids[i].pid, SIGKILL);
+        }
+    }
+    for (size_t i = 0; i < NKIDS; i++) {
+        struct child *c = &kids[i];
+        if (c->pid <= 0)
+            continue;
+        int status;
+        pid_t r;
+        while ((r = waitpid(c->pid, &status, 0)) < 0 && errno == EINTR)
+            ;
+        close_pipe(c);
+        if (r == c->pid)
+            log_exit(c, status);
+        else
+            sup_log("waitpid %s (pid %ld): %s", c->name, (long)c->pid, strerror(errno));
+        c->pid = 0;
+    }
+}
+
 static int usage(void)
 {
     fprintf(stderr, "usage: supervisor [-d DIR] --sim\n"
@@ -302,10 +356,12 @@ int main(int argc, char **argv)
     if (setup_children() < 0)
         return EXIT_SYSERR;
 
-    /* Block SIGCHLD before the first fork so none is missed; it is read from sfd. */
+    /* Block these before the first fork so none is missed; they are read from sfd. */
     sigset_t mask;
     sigemptyset(&mask);
     sigaddset(&mask, SIGCHLD);
+    sigaddset(&mask, SIGTERM);
+    sigaddset(&mask, SIGINT);
     if (sigprocmask(SIG_BLOCK, &mask, &orig_mask) < 0) {
         sup_log("sigprocmask: %s", strerror(errno));
         return EXIT_SYSERR;
@@ -316,15 +372,26 @@ int main(int argc, char **argv)
         return EXIT_SYSERR;
     }
 
+    int rc = EXIT_OK;
     for (size_t i = 0; i < NKIDS; i++) {
         if (spawn(&kids[i]) < 0) {
-            signal_all(SIGTERM);
-            return EXIT_SYSERR;
+            rc = EXIT_SYSERR;
+            begin_stop("startup failed");
+            break;
         }
     }
 
     /* Copy the children's stderr and reap them as they exit, until none is left. */
     while (reap() > 0) {
+        int timeout = -1;
+        if (stopping) {
+            int64_t left = stop_deadline_ms - now_ms();
+            if (left <= 0) {
+                kill_rest();
+                break;
+            }
+            timeout = (int)left;
+        }
         struct pollfd pfd[NKIDS + 1];
         struct child *who[NKIDS + 1];
         nfds_t n = 0;
@@ -336,25 +403,32 @@ int main(int argc, char **argv)
                 who[n++] = &kids[i];
             }
         }
-        if (poll(pfd, n, -1) < 0) {
+        if (poll(pfd, n, timeout) < 0) {
             if (errno == EINTR)
                 continue;
+            /* Can't watch the children any more: stop them without printing their output. */
             sup_log("poll: %s", strerror(errno));
-            signal_all(SIGTERM);
-            return EXIT_SYSERR;
+            begin_stop("poll failed");
+            struct timespec grace = {.tv_sec = CFG_STOP_GRACE_MS / 1000,
+                                     .tv_nsec = (CFG_STOP_GRACE_MS % 1000) * 1000000L};
+            nanosleep(&grace, NULL);
+            kill_rest();
+            rc = EXIT_SYSERR;
+            break;
         }
         for (nfds_t i = 1; i < n; i++)
             if (pfd[i].revents)
                 read_child(who[i]);
-        if (pfd[0].revents) { /* SIGCHLD: reap() at the top of the loop */
+        if (pfd[0].revents) { /* SIGCHLD needs nothing here: reap() at the top of the loop */
             struct signalfd_siginfo si;
             while (read(sfd, &si, sizeof si) == (ssize_t)sizeof si)
-                ;
+                if (si.ssi_signo == SIGTERM || si.ssi_signo == SIGINT)
+                    begin_stop(si.ssi_signo == SIGTERM ? "SIGTERM" : "SIGINT");
         }
     }
     for (size_t i = 0; i < NKIDS; i++)
         close_pipe(&kids[i]);
-    sup_log("all children have exited");
+    sup_log("%s; exit %d", stopping ? "stopped" : "all children have exited", rc);
     close(sfd);
-    return EXIT_OK;
+    return rc;
 }
