@@ -25,6 +25,10 @@
 #     pending restart is cancelled, the supervisor exits 0 within 2 s and no child is left. If
 #     the SIGTERM landed after the wait was over (a very slow machine), the cancel check is
 #     reported as not checked instead of failing.
+# 11. a child that can't be exec'd is retried with backoff: the binaries are copied to a temp
+#     bin/ with sampler not executable. execv fails (EACCES), the child exits 127 ("exec
+#     failed"), and it is retried with growing delays while pumpd and the hub keep running. Once
+#     sampler is executable again, the next attempt runs it.
 # Every wait is bounded, so a broken supervisor fails the test instead of hanging it.
 set -eu
 BIN=${BIN:?BIN not set}
@@ -199,4 +203,26 @@ if [ "$into" -lt $(( max_ms - 50 )) ]; then
 else
     echo "10. SIGTERM came ${into} ms into the $max_ms ms wait (too late to land in it): cancel NOT checked; nothing started after SIGTERM, exit 0: PASS"
 fi
+bin="$root/bin"; mkdir -p "$bin"
+cp "$BIN/supervisor" "$BIN/pumpd" "$BIN/hub" "$BIN/sampler" "$bin/"
+chmod a-x "$bin/sampler"
+d4="$root/d4"; mkdir -p "$d4"
+log="$root/supervisor4.err"
+$RUNNER "$bin/supervisor" -t -d "$d4" --sim 2>"$log" &
+sup=$!; sups="$sups $sup"
+execfail() { grep -c "\[supervisor\] sampler (pid [0-9]*) exited 127 (exec failed); restart #" "$log" || true; }
+wait_until 10 '[ "$(execfail)" -ge 3 ]' || fail "sampler exec failure not retried 3 times"
+grep -q "\[sampler\] exec $bin/sampler: Permission denied" "$log" || fail "the child's exec error was not relayed"
+ed=$(sed -n 's/.*\[supervisor\] sampler (pid [0-9]*) exited 127 (exec failed); restart #[0-9]* in \([0-9]*\) ms$/\1/p' "$log" | head -n 3 | tr '\n' ' ')
+set -- $ed
+[ "$1" -lt "$2" ] && [ "$2" -lt "$3" ] || fail "exec-failure retry delays don't grow: $ed"
+pp=$(child_pid pumpd); hp=$(child_pid hub); kids="$kids $pp $hp"
+alive "$pp" && alive "$hp" && alive "$sup" || fail "a failing sampler took something else down"
+chmod a+x "$bin/sampler"
+wait_until 5 'grep -q "\[sampler\] sampler: open " "$log"' || fail "sampler not run after it became executable again"
+kill -TERM "$sup"
+wait_until 2 '! alive "$sup"' || fail "exec-failure run: supervisor still running 2 s after SIGTERM"
+rc=0; wait "$sup" || rc=$?
+[ "$rc" -eq 0 ] || fail "exec-failure run: supervisor exited $rc"
+echo "11. sampler not executable: exit 127, retried after ${ed}ms, others still up; ran once executable again: PASS"
 echo "it_supervisor: PASS"
