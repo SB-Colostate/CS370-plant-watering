@@ -37,10 +37,11 @@ TESTS   = $(BIN)/test_smoke $(BIN)/test_record $(BIN)/test_store $(BIN)/test_par
           $(BIN)/test_pump_engine $(BIN)/test_pumpmsg $(BIN)/test_water_ack \
           $(BIN)/test_backoff $(BIN)/test_sockready $(BIN)/test_heartbeat \
           $(BIN)/test_procstat
-HELPERS = $(BIN)/mklog $(BIN)/mkevents $(BIN)/fakeuno $(BIN)/pumpcli $(BIN)/hubmsg $(BIN)/fakehub
+HELPERS = $(BIN)/mklog $(BIN)/mkevents $(BIN)/fakeuno $(BIN)/pumpcli $(BIN)/hubmsg $(BIN)/fakehub \
+          $(BIN)/mkrecs $(BIN)/webpoke
 SCRIPTS = tests/it_plantctl.sh tests/it_pipeline.sh tests/it_plantctl_events.sh tests/it_engine.sh \
           tests/it_pumpd.sh tests/it_plantctl_ack.sh tests/it_supervisor.sh \
-          tests/it_hub_heartbeat.sh tests/it_sampler_heartbeat.sh
+          tests/it_hub_heartbeat.sh tests/it_sampler_heartbeat.sh tests/it_plantweb.sh
 
 .PHONY: all test asan clean eval
 
@@ -77,6 +78,8 @@ $(BIN)/bench_store: $(OBJ)/tests/bench_store.o $(STORE_OBJS)
 $(BIN)/mklog:       $(OBJ)/tests/mklog.o $(STORE_OBJS)
 $(BIN)/mkevents:    $(OBJ)/tests/mkevents.o $(STORE_OBJS)
 $(BIN)/fakeuno:     $(OBJ)/tests/fakeuno.o
+$(BIN)/mkrecs:      $(OBJ)/tests/mkrecs.o $(STORE_OBJS)
+$(BIN)/webpoke:     $(OBJ)/tests/webpoke.o
 $(BIN)/hubmsg:      $(OBJ)/tests/hubmsg.o
 $(BIN)/fakehub:     $(OBJ)/tests/fakehub.o $(STORE_OBJS)
 $(BIN)/plantctl:    $(OBJ)/src/plantctl/plantctl.o $(STORE_OBJS) $(COMMON_OBJS) $(ENGINE_OBJS)
