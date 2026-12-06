@@ -49,6 +49,7 @@
 
 #include "common/config.h"
 #include "common/exitcodes.h"
+#include "common/heartbeat.h"
 #include "common/paths.h"
 #include "pumpd/pumpmsg.h"
 #include "supervisor/backoff.h"
@@ -89,6 +90,11 @@ struct child {
     pid_t pid;              /* 0: not running */
     int err_fd;             /* read end of the child's stderr pipe; -1: closed */
     int hb_fd;              /* read end of its heartbeat pipe (--heartbeat-fd); -1: closed */
+    char hb_buf[HB_LINE_MAX]; /* heartbeat line not finished yet */
+    size_t hb_len;
+    bool hb_skip;             /* dropping the rest of an overlong line */
+    char hb_last[HB_LINE_MAX]; /* latest complete heartbeat line, without newline; "" if none */
+    int64_t hb_last_ms;        /* CLOCK_MONOTONIC when it arrived; 0: none since this start */
     char buf[SUP_LINE_MAX]; /* start of a line not finished yet */
     size_t len;
     int64_t started_ms;    /* CLOCK_MONOTONIC when it was last started */
@@ -245,6 +251,10 @@ static int spawn(struct child *c)
     c->pid = pid;
     c->err_fd = p[0];
     c->hb_fd = h[0];
+    c->hb_len = 0;
+    c->hb_skip = false;
+    c->hb_last[0] = '\0';
+    c->hb_last_ms = 0;
     c->len = 0;
     c->started_ms = now_ms();
     sup_log("started %s pid %ld", c->name, (long)pid);
@@ -313,9 +323,52 @@ static void log_exit(const struct child *c, int status, const char *then)
     }
 }
 
+/* Read every heartbeat line the child has written and keep the latest. Heartbeat lines are
+ * never printed: they would bury the children's stderr under one line a second each. Lines are
+ * at most HB_LINE_MAX (heartbeat.h); a longer one is dropped. At EOF the pipe is closed. */
+static void read_heartbeat(struct child *c)
+{
+    char buf[1024];
+    for (;;) {
+        ssize_t r = read(c->hb_fd, buf, sizeof buf);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            return;
+        if (r <= 0) {
+            if (r < 0)
+                sup_log("read %s's heartbeat pipe: %s", c->name, strerror(errno));
+            close(c->hb_fd);
+            c->hb_fd = -1;
+            return;
+        }
+        for (ssize_t i = 0; i < r; i++) {
+            if (buf[i] == '\n') {
+                if (!c->hb_skip) {
+                    memcpy(c->hb_last, c->hb_buf, c->hb_len);
+                    c->hb_last[c->hb_len] = '\0';
+                    c->hb_last_ms = now_ms();
+                }
+                c->hb_len = 0;
+                c->hb_skip = false;
+            } else if (c->hb_skip) {
+                continue;
+            } else if (c->hb_len < sizeof c->hb_buf - 1) {
+                c->hb_buf[c->hb_len++] = buf[i];
+            } else {
+                c->hb_len = 0;
+                c->hb_skip = true;
+            }
+        }
+    }
+}
+
 /* Read what is left in a child's pipe and close it, and its heartbeat pipe. */
 static void close_pipe(struct child *c)
 {
+    if (c->hb_fd >= 0) {
+        read_heartbeat(c);
+    }
     if (c->hb_fd >= 0) {
         close(c->hb_fd);
         c->hb_fd = -1;
@@ -582,14 +635,22 @@ int main(int argc, char **argv)
         /* Waiting for a socket: no event says "now listening", so check again shortly. */
         if (!stopping && first_started < NKIDS && (timeout < 0 || timeout > CFG_START_POLL_MS))
             timeout = CFG_START_POLL_MS;
-        struct pollfd pfd[NKIDS + 1];
-        struct child *who[NKIDS + 1];
+        struct pollfd pfd[2 * NKIDS + 1];
+        struct child *who[2 * NKIDS + 1];
+        bool is_hb[2 * NKIDS + 1];
         nfds_t n = 0;
         pfd[n] = (struct pollfd){.fd = sfd, .events = POLLIN};
+        is_hb[n] = false;
         who[n++] = NULL;
         for (size_t i = 0; i < NKIDS; i++) {
             if (kids[i].err_fd >= 0) {
                 pfd[n] = (struct pollfd){.fd = kids[i].err_fd, .events = POLLIN};
+                is_hb[n] = false;
+                who[n++] = &kids[i];
+            }
+            if (kids[i].hb_fd >= 0) {
+                pfd[n] = (struct pollfd){.fd = kids[i].hb_fd, .events = POLLIN};
+                is_hb[n] = true;
                 who[n++] = &kids[i];
             }
         }
@@ -606,9 +667,14 @@ int main(int argc, char **argv)
             rc = EXIT_SYSERR;
             break;
         }
-        for (nfds_t i = 1; i < n; i++)
-            if (pfd[i].revents)
+        for (nfds_t i = 1; i < n; i++) {
+            if (!pfd[i].revents)
+                continue;
+            if (is_hb[i])
+                read_heartbeat(who[i]);
+            else
                 read_child(who[i]);
+        }
         if (!stopping) /* never start anything while stopping */
             start_due(now_ms());
         if (pfd[0].revents) { /* SIGCHLD needs nothing here: reap() at the top of the loop */
