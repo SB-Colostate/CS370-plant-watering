@@ -15,6 +15,16 @@
 # Restarts, with -t (TEST ONLY short backoff: 100 ms doubling to 1000 ms, reset after 3000 ms):
 #  7. kill -9 the hub: it comes back with a new pid ("restart #1 in 100 ms") and opens its log;
 #     killed again at once (far below the stable uptime), the delay grows ("restart #2 in 200 ms")
+#  8. the sampler (no Uno) keeps being restarted: its first 4 delays strictly increase and none
+#     passes the 1000 ms cap, which it reaches
+#  9. a pending restart doesn't block the loop: right after the sampler starts a 1000 ms wait,
+#     kill -9 the hub; its death must be logged within 500 ms of the kill. Both times come from
+#     the same clock (the test's `date` vs the log's own timestamps), so how fast the test reacts
+#     doesn't count. Correct code takes a few ms; a sleep in the loop takes about 1000 ms.
+# 10. SIGTERM during the sampler's 1000 ms wait: nothing is started after the SIGTERM, the
+#     pending restart is cancelled, the supervisor exits 0 within 2 s and no child is left. If
+#     the SIGTERM landed after the wait was over (a very slow machine), the cancel check is
+#     reported as not checked instead of failing.
 # Every wait is bounded, so a broken supervisor fails the test instead of hanging it.
 set -eu
 BIN=${BIN:?BIN not set}
@@ -142,8 +152,51 @@ wait_until 5 'opened_log "$h3"' || fail "restarted hub (pid $h3) did not open it
 alive "$h3" || fail "hub (pid $h3) not running after its second restart"
 echo "7. kill -9 hub: back as pid $h2 (restart #1 in $d1 ms); killed again at once: back as pid $h3 (restart #2 in $d2 ms): PASS"
 
+max_ms=1000 # CFG_TEST_BACKOFF_MAX_MS (-t)
+# sampler restart delays, in order
+sampler_delays() { sed -n 's/.*\[supervisor\] sampler (pid [0-9]*) exited .*; restart #[0-9]* in \([0-9]*\) ms$/\1/p' "$log"; }
+wait_until 10 'sampler_delays | grep -qx "$max_ms"' || fail "sampler delays never reached the $max_ms ms cap: $(sampler_delays | tr '\n' ' ')"
+first4=$(sampler_delays | head -n 4 | tr '\n' ' ')
+set -- $first4
+[ $# -eq 4 ] && [ "$1" -lt "$2" ] && [ "$2" -lt "$3" ] && [ "$3" -lt "$4" ] || fail "sampler's first 4 delays don't increase: $first4"
+for v in $(sampler_delays); do [ "$v" -le "$max_ms" ] || fail "sampler delay $v ms above the $max_ms ms cap"; done
+echo "8. sampler restarted $(sampler_delays | wc -l) times, delays $(sampler_delays | head -n 6 | tr '\n' ' ')ms (capped at $max_ms): PASS"
+
+# epoch ms of a log line's timestamp (same clock as `date +%s%3N`)
+line_ms() { date -d "$(printf '%s' "$1" | cut -c1-23)" +%s%3N; }
+fast_wait() { n=$(( $1 * 100 )); shift; while ! eval "$1"; do n=$((n - 1)); [ $n -gt 0 ] || return 1; sleep 0.01; done; }
+caps() { grep -c "\[supervisor\] sampler (pid [0-9]*) exited .*; restart #[0-9]* in $max_ms ms" "$log" || true; }
+
+seen=$(caps) # not "n": wait_until and fast_wait count down in n
+fast_wait 5 '[ "$(caps)" -gt "$seen" ]' || fail "no new sampler 1000 ms wait"
+wait_line=$(grep "in $max_ms ms\$" "$log" | grep '\[supervisor\] sampler' | tail -n 1)
+hk=$(child_pid hub); kids="$kids $hk"
+t_kill=$(date +%s%3N)
+kill -9 "$hk"
+wait_until 5 'grep -q "\[supervisor\] hub (pid $hk) killed by signal 9" "$log"' || fail "hub (pid $hk) kill -9 never logged"
+t_seen=$(line_ms "$(grep "\[supervisor\] hub (pid $hk) killed by signal 9" "$log")")
+react=$(( t_kill - $(line_ms "$wait_line") ))
+detect=$(( t_seen - t_kill ))
+[ "$detect" -lt 500 ] || fail "hub death logged $detect ms after kill -9 (limit 500) while the sampler waited: the loop is blocked"
+echo "9. hub killed ${react} ms into the sampler's $max_ms ms wait; its death logged ${detect} ms after the kill (limit 500): PASS"
+
+seen=$(caps) # not "n": wait_until and fast_wait count down in n
+fast_wait 5 '[ "$(caps)" -gt "$seen" ]' || fail "no new sampler 1000 ms wait before SIGTERM"
 kill -TERM "$sup"
-wait_until 5 '! alive "$sup"' || fail "restart run: supervisor still running 5 s after SIGTERM"
+wait_until 2 '! alive "$sup"' || fail "restart run: supervisor still running 2 s after SIGTERM"
 rc=0; wait "$sup" || rc=$?
 [ "$rc" -eq 0 ] || fail "restart run: supervisor exited $rc"
+wait_line=$(grep "in $max_ms ms\$" "$log" | grep '\[supervisor\] sampler' | tail -n 1)
+term_line=$(grep '\[supervisor\] SIGTERM: ' "$log")
+[ -n "$term_line" ] || fail "no SIGTERM line"
+awk 'index($0, "[supervisor] SIGTERM: ") { on = 1; next } on && /\[supervisor\] started / { bad = 1 } END { exit bad }' "$log" ||
+    fail "a child was started after SIGTERM"
+pkill -0 -P "$sup" 2>/dev/null && fail "children of the supervisor still running"
+into=$(( $(line_ms "$term_line") - $(line_ms "$wait_line") ))
+if [ "$into" -lt $(( max_ms - 50 )) ]; then
+    grep -q "\[supervisor\] sampler: pending restart cancelled (stopping)" "$log" || fail "pending sampler restart not cancelled"
+    echo "10. SIGTERM ${into} ms into the sampler's $max_ms ms wait: restart cancelled, nothing started, exit 0: PASS"
+else
+    echo "10. SIGTERM came ${into} ms into the $max_ms ms wait (too late to land in it): cancel NOT checked; nothing started after SIGTERM, exit 0: PASS"
+fi
 echo "it_supervisor: PASS"
