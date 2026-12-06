@@ -34,7 +34,8 @@ EVAL    = $(BIN)/bench_store
 TESTS   = $(BIN)/test_smoke $(BIN)/test_record $(BIN)/test_store $(BIN)/test_parse \
           $(BIN)/test_engine $(BIN)/test_filters $(BIN)/test_blocks $(BIN)/test_watering \
           $(BIN)/test_pump $(BIN)/test_verify $(BIN)/test_recovery $(BIN)/test_pumpctl \
-          $(BIN)/test_pump_engine $(BIN)/test_pumpmsg $(BIN)/test_water_ack
+          $(BIN)/test_pump_engine $(BIN)/test_pumpmsg $(BIN)/test_water_ack \
+          $(BIN)/test_heartbeat
 HELPERS = $(BIN)/mklog $(BIN)/mkevents $(BIN)/fakeuno $(BIN)/pumpcli $(BIN)/hubmsg $(BIN)/fakehub
 SCRIPTS = tests/it_plantctl.sh tests/it_pipeline.sh tests/it_plantctl_events.sh tests/it_engine.sh \
           tests/it_pumpd.sh tests/it_plantctl_ack.sh
@@ -82,6 +83,7 @@ $(BIN)/pumpd:       $(OBJ)/src/pumpd/pumpd.o $(OBJ)/src/pumpd/pumpmsg.o $(OBJ)/s
                     $(OBJ)/src/actuator/pump_simfile.o $(COMMON_OBJS)
 $(BIN)/pumpcli:     $(OBJ)/tests/pumpcli.o $(PUMPD_OBJS) $(OBJ)/src/actuator/pump.o
 $(BIN)/test_pumpmsg: $(OBJ)/tests/test_pumpmsg.o $(PUMPD_OBJS)
+$(BIN)/test_heartbeat: $(OBJ)/tests/test_heartbeat.o $(OBJ)/src/common/heartbeat.o
 $(BIN)/test_water_ack: $(OBJ)/tests/test_water_ack.o $(OBJ)/src/hub/water.o $(OBJ)/src/actuator/pump_simfile.o \
                     $(STORE_OBJS) $(COMMON_OBJS) $(ENGINE_OBJS) $(PUMP_OBJS)
 
