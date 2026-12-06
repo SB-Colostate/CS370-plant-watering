@@ -50,6 +50,7 @@
  * leaves room for a stand-in that first beats after 3 s (tests/it_supervisor.sh). */
 #define CFG_TEST_HEARTBEAT_TIMEOUT_MS 2000
 #define CFG_TEST_HEARTBEAT_STARTUP_MS 4000
+#define CFG_TEST_STATUS_PERIOD_MS     1000 /* soak log status lines, so a test sees several */
 
 /* Pump safety (CLAUDE.md hard constraint): no single pump run may exceed 10 minutes. Enforced by
  * the pump-control layer and the supervisor; the engine only refuses to ask for more.

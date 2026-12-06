@@ -737,9 +737,10 @@ static int usage(void)
                     "  --sim   required: pumpd uses its SIMULATED relay (the only backend so far)\n"
                     "  -d DIR  data dir passed to every child (default ~/plant-data)\n"
                     "  -t      TESTS ONLY: short restart backoff (%d ms -> %d ms, reset after %d ms),\n"
-                    "          heartbeat timeout %d ms (%d ms before the first); never for a real run\n",
+                    "          heartbeat timeout %d ms (%d ms before the first), soak log status\n"
+                    "          every %d ms; never for a real run\n",
             CFG_TEST_BACKOFF_MIN_MS, CFG_TEST_BACKOFF_MAX_MS, CFG_TEST_STABLE_UPTIME_MS,
-            CFG_TEST_HEARTBEAT_TIMEOUT_MS, CFG_TEST_HEARTBEAT_STARTUP_MS);
+            CFG_TEST_HEARTBEAT_TIMEOUT_MS, CFG_TEST_HEARTBEAT_STARTUP_MS, CFG_TEST_STATUS_PERIOD_MS);
     return EXIT_USAGE;
 }
 
@@ -757,6 +758,7 @@ int main(int argc, char **argv)
             start_wait_ms = CFG_TEST_START_WAIT_MS;
             hb_startup_ms = CFG_TEST_HEARTBEAT_STARTUP_MS;
             hb_timeout_ms = CFG_TEST_HEARTBEAT_TIMEOUT_MS;
+            status_period_ms = CFG_TEST_STATUS_PERIOD_MS;
         } else if (strcmp(argv[i], "-d") == 0 && i + 1 < argc) {
             int n = snprintf(dir, sizeof dir, "%s", argv[++i]);
             if (n <= 0 || (size_t)n >= sizeof dir)
@@ -774,9 +776,10 @@ int main(int argc, char **argv)
         return EXIT_SYSERR;
     if (test_timings)
         sup_log("TEST TIMINGS (-t): restart backoff %u ms -> %u ms, reset after %u ms, "
-                "start wait %u ms, heartbeat timeout %u ms (%u ms before the first); TESTS ONLY",
+                "start wait %u ms, heartbeat timeout %u ms (%u ms before the first), soak log "
+                "every %u ms; TESTS ONLY",
                 backoff_min_ms, backoff_max_ms, stable_uptime_ms, start_wait_ms, hb_timeout_ms,
-                hb_startup_ms);
+                hb_startup_ms, status_period_ms);
 
     /* Block these before the first fork so none is missed; they are read from sfd. */
     sigset_t mask;
