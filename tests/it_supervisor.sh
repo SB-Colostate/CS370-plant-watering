@@ -60,6 +60,15 @@
 #     timeout ("no heartbeat since it started", N from 4000 to 4500), not after 2000 ms
 # 18. a slow sampler that first beats after 3 s (past the 2000 ms steady timeout, inside the
 #     startup one), then every 0.5 s, is not killed
+# Soak log DIR/plant.log (-t: a status round every 1000 ms):
+# 19. in a DIR with a space: the first line is "kind=start pid=<supervisor> backend=sim
+#     test_timings=1 rev=<the commit built> dir=<DIR>" (and run 1, without -t, logged
+#     test_timings=0); at least 3 status lines each for pumpd, hub and the supervisor, in format,
+#     rss_kb > 0, the hub's hb= is its own heartbeat, mono_ms about 1000 apart; kill -9 the hub:
+#     kind=exit (signal:9, restart_in_ms) and kind=restart lines; SIGSTOP the new hub: kind=hung
+#     with its last heartbeat, then kind=exit with hung=1
+# 20. plant.log a symlink to /dev/full (every write fails): one stderr line, and the supervisor
+#     keeps supervising (children up, exit 0 on SIGTERM)
 # Every wait is bounded, so a broken supervisor fails the test instead of hanging it.
 set -eu
 BIN=${BIN:?BIN not set}
@@ -456,4 +465,63 @@ wait_until 5 '! alive "$sup"' || fail "slow-start run: supervisor still running 
 rc=0; wait "$sup" || rc=$?
 [ "$rc" -eq 0 ] || fail "slow-start run: supervisor exited $rc"
 echo "18. sampler that first beats after 3 s: not killed (startup timeout $hb_startup ms applies until then): PASS"
+
+# the commit this tree is (the Makefile bakes it in); "unknown" without git
+want_rev=$( (git rev-parse --short HEAD) 2>/dev/null || echo unknown)
+grep -q "kind=start pid=[0-9]* backend=sim test_timings=0 rev=$want_rev dir=$d\$" "$d/plant.log" ||
+    fail "run without -t: no 'kind=start ... test_timings=0 rev=$want_rev' line in plant.log"
+d12="$root/d 12"; mkdir -p "$d12"
+log="$root/supervisor12.err"
+soak="$d12/plant.log"
+$RUNNER "$BIN/supervisor" -t -d "$d12" --sim 2>"$log" &
+sup=$!; sups="$sups $sup"
+statuses() { grep -c "kind=status name=$1 " "$soak" 2>/dev/null || true; }
+wait_until 10 '[ "$(statuses supervisor)" -ge 3 ] && [ "$(statuses hub)" -ge 3 ]' || fail "soak run: fewer than 3 status rounds in plant.log"
+first=$(head -n 1 "$soak")
+case $first in
+"t="*" kind=start pid=$sup backend=sim test_timings=1 rev=$want_rev dir=$d12") ;;
+*) fail "soak run: first plant.log line is not the start line: $first" ;;
+esac
+for n in pumpd hub supervisor; do [ "$(statuses $n)" -ge 3 ] || fail "soak run: $(statuses $n) status lines for $n"; done
+lead="t=$stamp mono_ms=[0-9]+ kind=status name="
+bad=$(grep "kind=status name=\(pumpd\|hub\) " "$soak" | grep -Evc "^${lead}(pumpd|hub) pid=[0-9]+ running=1 up_s=[0-9]+ restarts=[0-9]+ rss_kb=[1-9][0-9]* cpu_ms=[0-9]+ hb_age_ms=-?[0-9]+ hb=" || true)
+[ "$bad" -eq 0 ] || fail "soak run: $bad pumpd/hub status line(s) not in format"
+bad=$(grep "kind=status name=supervisor " "$soak" | grep -Evc "^${lead}supervisor pid=$sup running=1 up_s=[0-9]+ restarts=0 rss_kb=[1-9][0-9]* cpu_ms=[0-9]+\$" || true)
+[ "$bad" -eq 0 ] || fail "soak run: $bad supervisor status line(s) not in format"
+hp=$(child_pid hub); kids="$kids $hp"
+grep "kind=status name=hub pid=$hp " "$soak" | tail -n 1 | grep -q " hb=hub pid=$hp received=" || fail "soak run: hub status line without its own heartbeat after hb="
+gaps=$(grep "kind=status name=supervisor " "$soak" | sed -n 's/.* mono_ms=\([0-9]*\) .*/\1/p' | awk 'NR > 1 { print $1 - prev } { prev = $1 }')
+for g in $gaps; do [ "$g" -ge 900 ] && [ "$g" -le 1500 ] || fail "soak run: status rounds $g ms apart (period 1000)"; done
+kill -9 "$hp"
+wait_until 5 'grep -q "kind=restart name=hub pid=[0-9]* restart=1\$" "$soak"' || fail "soak run: no kind=restart line after kill -9 of the hub"
+grep -Eq "kind=exit name=hub pid=$hp up_s=[0-9]+ how=signal:9 hung=0 then=restart_in_ms:[0-9]+\$" "$soak" || fail "soak run: no kind=exit line for the killed hub"
+h2=$(child_pid hub); kids="$kids $h2"
+sleep 1.5 # its first heartbeats
+kill -STOP "$h2"
+wait_until 6 'grep -q "kind=hung name=hub pid=$h2 " "$soak"' || fail "soak run: no kind=hung line for the SIGSTOPped hub"
+grep "kind=hung name=hub pid=$h2 " "$soak" | grep -Eq "silent_ms=[0-9]+ hb_age_ms=[0-9]+ hb=hub pid=$h2 received=" || fail "soak run: kind=hung line without the hub's last heartbeat"
+wait_until 5 'grep -Eq "kind=exit name=hub pid=$h2 .* how=signal:9 hung=1 " "$soak"' || fail "soak run: no kind=exit hung=1 line"
+kill -TERM "$sup"
+wait_until 5 '! alive "$sup"' || fail "soak run: supervisor still running 5 s after SIGTERM"
+rc=0; wait "$sup" || rc=$?
+[ "$rc" -eq 0 ] || fail "soak run: supervisor exited $rc"
+grep -Eq "soak log .*(open|write) failed" "$log" && fail "soak run: a soak log error on stderr: $(grep -E 'soak log .*(open|write) failed' "$log")"
+echo "19. plant.log: start line (test_timings=1 rev=$want_rev; 0 without -t), $(statuses supervisor) status rounds, exit/restart after kill -9, hung + exit hung=1 after SIGSTOP: PASS"
+
+d13="$root/d13"; mkdir -p "$d13"
+ln -s /dev/full "$d13/plant.log"
+log="$root/supervisor13.err"
+$RUNNER "$BIN/supervisor" -t -d "$d13" --sim 2>"$log" &
+sup=$!; sups="$sups $sup"
+wait_until 5 'grep -q "soak log .* write failed" "$log"' || fail "/dev/full run: no 'write failed' line on stderr"
+sleep 3 # three more status rounds that would fail
+errs=$(grep -Ec 'soak log .*(open|write) failed' "$log" || true)
+[ "$errs" -eq 1 ] || fail "/dev/full run: the soak log error was reported $errs times"
+pp=$(child_pid pumpd); hp=$(child_pid hub); kids="$kids $pp $hp"
+alive "$sup" && alive "$pp" && alive "$hp" || fail "/dev/full run: a failing soak log stopped the supervisor or a child"
+kill -TERM "$sup"
+wait_until 5 '! alive "$sup"' || fail "/dev/full run: supervisor still running 5 s after SIGTERM"
+rc=0; wait "$sup" || rc=$?
+[ "$rc" -eq 0 ] || fail "/dev/full run: supervisor exited $rc"
+echo "20. plant.log on /dev/full: one stderr line ($(grep -E 'soak log .*write failed' "$log" | sed 's/.*: write failed: /write failed: /')), supervision went on, exit 0: PASS"
 echo "it_supervisor: PASS"
