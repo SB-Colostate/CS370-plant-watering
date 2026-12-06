@@ -28,6 +28,11 @@
 #define CFG_STABLE_UPTIME_MS     60000  /* backoff resets after this much uptime */
 #define CFG_STATUS_PERIOD_MS     60000  /* heartbeat line with RSS to plant.log */
 #define CFG_STOP_GRACE_MS        3000   /* SIGTERM -> SIGKILL */
+/* TEST ONLY: `supervisor -t` uses these instead, so restart tests run in seconds. Never for a
+ * real run. */
+#define CFG_TEST_BACKOFF_MIN_MS   100
+#define CFG_TEST_BACKOFF_MAX_MS   1000
+#define CFG_TEST_STABLE_UPTIME_MS 3000
 
 /* Pump safety (CLAUDE.md hard constraint): no single pump run may exceed 10 minutes. Enforced by
  * the pump-control layer and the supervisor; the engine only refuses to ask for more.

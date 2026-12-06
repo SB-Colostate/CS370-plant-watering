@@ -1,9 +1,10 @@
 /* supervisor (owner: Jim): mechanism E.
  *
- *   supervisor [-d DIR] --sim
+ *   supervisor [-d DIR] [-t] --sim
  *
  * --sim is required: it is passed to pumpd, whose SIMULATED relay is the only backend so far.
  * DIR defaults to ~/plant-data and is passed to every child as -d DIR.
+ * -t is for TESTS ONLY: short restart backoff (CFG_TEST_* in config.h instead of CFG_BACKOFF_*).
  *
  * THE SUPERVISOR NEVER TOUCHES THE PUMP OR ANY GPIO. pumpd is the only process that drives the
  * relay. If pumpd dies or hangs, the backstop is pumpd's own OFF at its next start plus a relay
@@ -49,6 +50,11 @@
 #include "common/paths.h"
 
 static char dir[PATH_MAX];
+
+/* Restart backoff (DESIGN §2). -t swaps in the CFG_TEST_* values: TESTS ONLY. */
+static uint32_t backoff_min_ms = CFG_BACKOFF_MIN_MS;
+static uint32_t backoff_max_ms = CFG_BACKOFF_MAX_MS;
+static uint32_t stable_uptime_ms = CFG_STABLE_UPTIME_MS;
 
 #define ARGS_MAX 4       /* arguments after argv[0], at most */
 #define SUP_LINE_MAX 512 /* a longer line from a child is printed in pieces */
@@ -335,9 +341,12 @@ static void kill_rest(void)
 
 static int usage(void)
 {
-    fprintf(stderr, "usage: supervisor [-d DIR] --sim\n"
+    fprintf(stderr, "usage: supervisor [-d DIR] [-t] --sim\n"
                     "  --sim   required: pumpd uses its SIMULATED relay (the only backend so far)\n"
-                    "  -d DIR  data dir passed to every child (default ~/plant-data)\n");
+                    "  -d DIR  data dir passed to every child (default ~/plant-data)\n"
+                    "  -t      TESTS ONLY: short restart backoff (%d ms -> %d ms, reset after %d ms);\n"
+                    "          never use it for a real run\n",
+            CFG_TEST_BACKOFF_MIN_MS, CFG_TEST_BACKOFF_MAX_MS, CFG_TEST_STABLE_UPTIME_MS);
     return EXIT_USAGE;
 }
 
@@ -347,7 +356,11 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--sim") == 0)
             sim = true;
-        else if (strcmp(argv[i], "-d") == 0 && i + 1 < argc) {
+        else if (strcmp(argv[i], "-t") == 0) {
+            backoff_min_ms = CFG_TEST_BACKOFF_MIN_MS;
+            backoff_max_ms = CFG_TEST_BACKOFF_MAX_MS;
+            stable_uptime_ms = CFG_TEST_STABLE_UPTIME_MS;
+        } else if (strcmp(argv[i], "-d") == 0 && i + 1 < argc) {
             int n = snprintf(dir, sizeof dir, "%s", argv[++i]);
             if (n <= 0 || (size_t)n >= sizeof dir)
                 return usage();
@@ -362,6 +375,9 @@ int main(int argc, char **argv)
     }
     if (setup_children() < 0)
         return EXIT_SYSERR;
+    if (backoff_min_ms != CFG_BACKOFF_MIN_MS)
+        sup_log("TEST TIMINGS (-t): restart backoff %u ms -> %u ms, reset after %u ms; TESTS ONLY",
+                backoff_min_ms, backoff_max_ms, stable_uptime_ms);
 
     /* Block these before the first fork so none is missed; they are read from sfd. */
     sigset_t mask;
