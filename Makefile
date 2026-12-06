@@ -49,6 +49,18 @@ all: $(PROGS)
 eval: $(EVAL)
 
 # Depend on the Makefile so a flag change rebuilds everything.
+# The commit the supervisor is built from, for its "kind=start" soak log line; "unknown" without
+# git or outside a checkout. $(OBJ)/gitrev changes only when it does, so a pull rebuilds the
+# supervisor and an old object never reports a stale commit.
+GIT_REV := $(shell (git rev-parse --short HEAD) 2>/dev/null || echo unknown)
+$(OBJ)/gitrev: FORCE
+	@mkdir -p $(dir $@)
+	@echo '$(GIT_REV)' | cmp -s - $@ || echo '$(GIT_REV)' > $@
+$(OBJ)/src/supervisor/supervisor.o: $(OBJ)/gitrev
+$(OBJ)/src/supervisor/supervisor.o: CFLAGS += -DGIT_REV='"$(GIT_REV)"'
+.PHONY: FORCE
+FORCE:
+
 $(OBJ)/%.o: %.c Makefile
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@

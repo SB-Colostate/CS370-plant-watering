@@ -59,6 +59,11 @@
 
 static char dir[PATH_MAX];
 
+#ifndef GIT_REV
+#define GIT_REV "unknown" /* the Makefile passes the commit; see $(OBJ)/gitrev there */
+#endif
+
+static bool test_timings; /* -t given: every CFG_TEST_* value below is in use. TESTS ONLY */
 /* Restart backoff (DESIGN §2). -t swaps in the CFG_TEST_* values: TESTS ONLY. */
 static uint32_t backoff_min_ms = CFG_BACKOFF_MIN_MS;
 static uint32_t backoff_max_ms = CFG_BACKOFF_MAX_MS;
@@ -745,6 +750,7 @@ int main(int argc, char **argv)
         if (strcmp(argv[i], "--sim") == 0)
             sim = true;
         else if (strcmp(argv[i], "-t") == 0) {
+            test_timings = true;
             backoff_min_ms = CFG_TEST_BACKOFF_MIN_MS;
             backoff_max_ms = CFG_TEST_BACKOFF_MAX_MS;
             stable_uptime_ms = CFG_TEST_STABLE_UPTIME_MS;
@@ -766,7 +772,7 @@ int main(int argc, char **argv)
     }
     if (setup_children() < 0)
         return EXIT_SYSERR;
-    if (backoff_min_ms != CFG_BACKOFF_MIN_MS)
+    if (test_timings)
         sup_log("TEST TIMINGS (-t): restart backoff %u ms -> %u ms, reset after %u ms, "
                 "start wait %u ms, heartbeat timeout %u ms (%u ms before the first); TESTS ONLY",
                 backoff_min_ms, backoff_max_ms, stable_uptime_ms, start_wait_ms, hb_timeout_ms,
@@ -791,6 +797,10 @@ int main(int argc, char **argv)
     sup_started_ms = now_ms();
     next_status_ms = sup_started_ms + status_period_ms;
     soak_open();
+    /* First line of every run: proves from the soak log itself which code ran and that it used
+     * real timings (test_timings=0). dir goes last: it may contain spaces. */
+    soak_line("kind=start pid=%ld backend=sim test_timings=%d rev=%s dir=%s", (long)getpid(),
+              test_timings ? 1 : 0, GIT_REV, dir);
 
     int rc = EXIT_OK;
     if (spawn(&kids[0]) < 0) /* pumpd; the others are started in order from the loop */
