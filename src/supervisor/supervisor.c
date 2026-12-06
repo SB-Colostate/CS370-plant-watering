@@ -4,15 +4,24 @@
  *
  * --sim is required: it is passed to pumpd, whose SIMULATED relay is the only backend so far.
  * DIR defaults to ~/plant-data and is passed to every child as -d DIR.
+ *
+ * Logging: each child's stderr is a pipe to the supervisor, which writes every line on its own
+ * stderr as "<local time to the ms> [<child>] <line>"; its own lines use [supervisor]. The time
+ * is CLOCK_REALTIME: the Pi 3 has no RTC, so it is only right once NTP (or a person) has set the
+ * clock after boot.
  */
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "common/exitcodes.h"
@@ -20,7 +29,8 @@
 
 static char dir[PATH_MAX];
 
-#define ARGS_MAX 4 /* arguments after argv[0], at most */
+#define ARGS_MAX 4       /* arguments after argv[0], at most */
+#define SUP_LINE_MAX 512 /* a longer line from a child is printed in pieces */
 
 /* The children, started in this order: pumpd first, so the relay is OFF before the hub runs
  * (docs/pumpd.md, "Start order"). "DIR" in args stands for the data dir. */
@@ -29,15 +39,53 @@ struct child {
     const char *args[ARGS_MAX + 1]; /* NULL-terminated */
     char path[PATH_MAX];
     char *argv[ARGS_MAX + 2];
-    pid_t pid; /* 0: not running */
+    pid_t pid;              /* 0: not running */
+    int err_fd;             /* read end of the child's stderr pipe; -1: closed */
+    char buf[SUP_LINE_MAX]; /* start of a line not finished yet */
+    size_t len;
 };
 
 static struct child kids[] = {
-    {.name = "pumpd", .args = {"--sim", "-d", "DIR"}},
-    {.name = "hub", .args = {"-d", "DIR"}},
-    {.name = "sampler", .args = {"-d", "DIR"}},
+    {.name = "pumpd", .args = {"--sim", "-d", "DIR"}, .err_fd = -1},
+    {.name = "hub", .args = {"-d", "DIR"}, .err_fd = -1},
+    {.name = "sampler", .args = {"-d", "DIR"}, .err_fd = -1},
 };
 #define NKIDS (sizeof kids / sizeof kids[0])
+
+/* One line on our stderr: "<time> [name] text". A single write, so lines don't mix. */
+static void emit(const char *name, const char *text, size_t len)
+{
+    struct timespec ts;
+    struct tm tm;
+    char stamp[32] = "?";
+    if (clock_gettime(CLOCK_REALTIME, &ts) == 0 && localtime_r(&ts.tv_sec, &tm)) {
+        size_t n = strftime(stamp, sizeof stamp, "%Y-%m-%dT%H:%M:%S", &tm);
+        snprintf(stamp + n, sizeof stamp - n, ".%03ld", ts.tv_nsec / 1000000);
+    }
+    char out[SUP_LINE_MAX + 64];
+    int n = snprintf(out, sizeof out, "%s [%s] %.*s\n", stamp, name, (int)len, text);
+    if (n < 0)
+        return;
+    if ((size_t)n >= sizeof out) { /* can't happen with these sizes; keep the newline anyway */
+        n = (int)sizeof out - 1;
+        out[n - 1] = '\n';
+    }
+    ssize_t w = write(STDERR_FILENO, out, (size_t)n);
+    (void)w; /* nowhere left to report a failed write to stderr */
+}
+
+static void sup_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void sup_log(const char *fmt, ...)
+{
+    char line[SUP_LINE_MAX];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    if (n < 0)
+        return;
+    emit("supervisor", line, (size_t)n < sizeof line ? (size_t)n : sizeof line - 1);
+}
 
 /* Fill in each child's path and argv. The binaries are found next to the supervisor's own
  * (/proc/self/exe), so build/bin/supervisor runs build/bin/pumpd. Returns 0 or -1. */
@@ -46,7 +94,7 @@ static int setup_children(void)
     char self[PATH_MAX];
     ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
     if (n < 0) {
-        fprintf(stderr, "supervisor: readlink /proc/self/exe: %s\n", strerror(errno));
+        sup_log("readlink /proc/self/exe: %s", strerror(errno));
         return -1;
     }
     self[n] = '\0';
@@ -59,7 +107,7 @@ static int setup_children(void)
         struct child *c = &kids[i];
         int len = snprintf(c->path, sizeof c->path, "%s/%s", self, c->name);
         if (len < 0 || (size_t)len >= sizeof c->path) {
-            fprintf(stderr, "supervisor: path to %s too long\n", c->name);
+            sup_log("path to %s too long", c->name);
             return -1;
         }
         size_t a = 0;
@@ -74,22 +122,74 @@ static int setup_children(void)
 /* Exit code of a child whose execv failed (shell convention). */
 #define EXIT_EXEC_FAILED 127
 
-/* fork + execv one child. Returns 0, or -1 if fork failed (logged). */
+/* fork + execv one child, its stderr going to a new pipe. Every fd the supervisor holds is
+ * O_CLOEXEC, so the child starts with only 0, 1 and 2. Returns 0, or -1 (logged). */
 static int spawn(struct child *c)
 {
+    int p[2];
+    if (pipe2(p, O_CLOEXEC) < 0) {
+        sup_log("pipe for %s: %s", c->name, strerror(errno));
+        return -1;
+    }
     pid_t pid = fork();
     if (pid < 0) {
-        fprintf(stderr, "supervisor: fork for %s: %s\n", c->name, strerror(errno));
+        sup_log("fork for %s: %s", c->name, strerror(errno));
+        close(p[0]);
+        close(p[1]);
         return -1;
     }
     if (pid == 0) {
+        if (dup2(p[1], STDERR_FILENO) < 0) /* dup2 clears O_CLOEXEC on fd 2 */
+            _exit(EXIT_EXEC_FAILED);
         execv(c->path, c->argv);
-        fprintf(stderr, "%s: exec %s: %s\n", c->name, c->path, strerror(errno));
+        dprintf(STDERR_FILENO, "exec %s: %s\n", c->path, strerror(errno));
         _exit(EXIT_EXEC_FAILED);
     }
+    close(p[1]);
+    /* Only our end is non-blocking: the child's stderr stays a normal blocking pipe. */
+    int fl = fcntl(p[0], F_GETFL);
+    if (fl < 0 || fcntl(p[0], F_SETFL, fl | O_NONBLOCK) < 0)
+        sup_log("O_NONBLOCK on %s's stderr: %s", c->name, strerror(errno));
     c->pid = pid;
-    fprintf(stderr, "supervisor: started %s pid %ld\n", c->name, (long)pid);
+    c->err_fd = p[0];
+    c->len = 0;
+    sup_log("started %s pid %ld", c->name, (long)pid);
     return 0;
+}
+
+/* Print every complete line the child has written; at EOF, also the unfinished rest. */
+static void read_child(struct child *c)
+{
+    for (;;) {
+        ssize_t r = read(c->err_fd, c->buf + c->len, sizeof c->buf - c->len);
+        if (r > 0) {
+            c->len += (size_t)r;
+            char *nl;
+            while ((nl = memchr(c->buf, '\n', c->len)) != NULL) {
+                size_t line = (size_t)(nl - c->buf);
+                emit(c->name, c->buf, line);
+                c->len -= line + 1;
+                memmove(c->buf, nl + 1, c->len);
+            }
+            if (c->len == sizeof c->buf) { /* no newline in SUP_LINE_MAX bytes */
+                emit(c->name, c->buf, c->len);
+                c->len = 0;
+            }
+            continue;
+        }
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            return;
+        if (r < 0)
+            sup_log("read %s's stderr: %s", c->name, strerror(errno));
+        if (c->len > 0)
+            emit(c->name, c->buf, c->len);
+        c->len = 0;
+        close(c->err_fd);
+        c->err_fd = -1;
+        return;
+    }
 }
 
 static void signal_all(int sig)
@@ -134,7 +234,30 @@ int main(int argc, char **argv)
             return EXIT_SYSERR;
         }
     }
-    /* Wait until every child has exited. */
+    /* Copy the children's stderr until every pipe is closed, then wait for the children. */
+    for (;;) {
+        struct pollfd pfd[NKIDS];
+        struct child *who[NKIDS];
+        nfds_t n = 0;
+        for (size_t i = 0; i < NKIDS; i++) {
+            if (kids[i].err_fd >= 0) {
+                pfd[n] = (struct pollfd){.fd = kids[i].err_fd, .events = POLLIN};
+                who[n++] = &kids[i];
+            }
+        }
+        if (n == 0)
+            break;
+        if (poll(pfd, n, -1) < 0) {
+            if (errno == EINTR)
+                continue;
+            sup_log("poll: %s", strerror(errno));
+            signal_all(SIGTERM);
+            return EXIT_SYSERR;
+        }
+        for (nfds_t i = 0; i < n; i++)
+            if (pfd[i].revents)
+                read_child(who[i]);
+    }
     for (;;)
         if (wait(NULL) < 0 && errno != EINTR)
             break;
