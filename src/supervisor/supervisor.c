@@ -5,15 +5,68 @@
  * --sim is required: it is passed to pumpd, whose SIMULATED relay is the only backend so far.
  * DIR defaults to ~/plant-data and is passed to every child as -d DIR.
  */
+#include <errno.h>
 #include <limits.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/types.h>
+#include <unistd.h>
 
 #include "common/exitcodes.h"
 #include "common/paths.h"
 
 static char dir[PATH_MAX];
+
+#define ARGS_MAX 4 /* arguments after argv[0], at most */
+
+/* The children, started in this order: pumpd first, so the relay is OFF before the hub runs
+ * (docs/pumpd.md, "Start order"). "DIR" in args stands for the data dir. */
+struct child {
+    const char *name;               /* binary name, next to the supervisor's own */
+    const char *args[ARGS_MAX + 1]; /* NULL-terminated */
+    char path[PATH_MAX];
+    char *argv[ARGS_MAX + 2];
+};
+
+static struct child kids[] = {
+    {.name = "pumpd", .args = {"--sim", "-d", "DIR"}},
+    {.name = "hub", .args = {"-d", "DIR"}},
+    {.name = "sampler", .args = {"-d", "DIR"}},
+};
+#define NKIDS (sizeof kids / sizeof kids[0])
+
+/* Fill in each child's path and argv. The binaries are found next to the supervisor's own
+ * (/proc/self/exe), so build/bin/supervisor runs build/bin/pumpd. Returns 0 or -1. */
+static int setup_children(void)
+{
+    char self[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
+    if (n < 0) {
+        fprintf(stderr, "supervisor: readlink /proc/self/exe: %s\n", strerror(errno));
+        return -1;
+    }
+    self[n] = '\0';
+    char *slash = strrchr(self, '/');
+    if (!slash)
+        return -1;
+    *slash = '\0';
+
+    for (size_t i = 0; i < NKIDS; i++) {
+        struct child *c = &kids[i];
+        int len = snprintf(c->path, sizeof c->path, "%s/%s", self, c->name);
+        if (len < 0 || (size_t)len >= sizeof c->path) {
+            fprintf(stderr, "supervisor: path to %s too long\n", c->name);
+            return -1;
+        }
+        size_t a = 0;
+        c->argv[a++] = c->path;
+        for (size_t j = 0; c->args[j]; j++)
+            c->argv[a++] = strcmp(c->args[j], "DIR") == 0 ? dir : (char *)c->args[j];
+        c->argv[a] = NULL;
+    }
+    return 0;
+}
 
 static int usage(void)
 {
@@ -42,6 +95,13 @@ int main(int argc, char **argv)
         fprintf(stderr, "supervisor: $HOME unset; pass -d DIR\n");
         return EXIT_USAGE;
     }
-    fprintf(stderr, "supervisor: data dir %s; no children started yet\n", dir);
+    if (setup_children() < 0)
+        return EXIT_SYSERR;
+    for (size_t i = 0; i < NKIDS; i++) {
+        fprintf(stderr, "supervisor: %s:", kids[i].name);
+        for (size_t a = 0; kids[i].argv[a]; a++)
+            fprintf(stderr, " %s", kids[i].argv[a]);
+        fprintf(stderr, " (not started yet)\n");
+    }
     return EXIT_OK;
 }
