@@ -61,6 +61,9 @@ static char dir[PATH_MAX];
 static uint32_t backoff_min_ms = CFG_BACKOFF_MIN_MS;
 static uint32_t backoff_max_ms = CFG_BACKOFF_MAX_MS;
 static uint32_t stable_uptime_ms = CFG_STABLE_UPTIME_MS;
+/* Heartbeat watchdog: no first heartbeat within hb_startup_ms of a start, and the child is
+ * killed as HUNG. */
+static uint32_t hb_startup_ms = CFG_HEARTBEAT_STARTUP_MS;
 /* How long a first start waits for a socket before it says so (it keeps waiting). */
 static uint32_t start_wait_ms = CFG_START_WAIT_MS;
 
@@ -95,6 +98,7 @@ struct child {
     bool hb_skip;             /* dropping the rest of an overlong line */
     char hb_last[HB_LINE_MAX]; /* latest complete heartbeat line, without newline; "" if none */
     int64_t hb_last_ms;        /* CLOCK_MONOTONIC when it arrived; 0: none since this start */
+    bool hung;                 /* killed as HUNG, not reaped yet */
     char buf[SUP_LINE_MAX]; /* start of a line not finished yet */
     size_t len;
     int64_t started_ms;    /* CLOCK_MONOTONIC when it was last started */
@@ -255,6 +259,7 @@ static int spawn(struct child *c)
     c->hb_skip = false;
     c->hb_last[0] = '\0';
     c->hb_last_ms = 0;
+    c->hung = false;
     c->len = 0;
     c->started_ms = now_ms();
     sup_log("started %s pid %ld", c->name, (long)pid);
@@ -426,6 +431,40 @@ static int poll_timeout(int64_t now, bool stopping_now, int64_t stop_deadline)
     for (size_t i = 0; i < NKIDS; i++)
         if (kids[i].restart_at_ms && kids[i].restart_at_ms < due)
             due = kids[i].restart_at_ms;
+    if (due == INT64_MAX)
+        return -1;
+    return due <= now ? 0 : (int)(due - now);
+}
+
+/* When child c is due its first heartbeat: hb_startup_ms after its start. INT64_MAX once it
+ * has sent one. */
+static int64_t hb_deadline(const struct child *c)
+{
+    return c->hb_last_ms ? INT64_MAX : c->started_ms + hb_startup_ms;
+}
+
+/* SIGKILL every running child that missed its heartbeat deadline. The kill is reaped like any
+ * other exit, so the restart backoff handles it. Not called while stopping. */
+static void watchdog(int64_t now)
+{
+    for (size_t i = 0; i < NKIDS; i++) {
+        struct child *c = &kids[i];
+        if (c->pid <= 0 || c->hung || now < hb_deadline(c))
+            continue;
+        sup_log("%s HUNG (no heartbeat for %lld ms) -> SIGKILL; no heartbeat since it started",
+                c->name, (long long)(now - c->started_ms));
+        kill(c->pid, SIGKILL);
+        c->hung = true;
+    }
+}
+
+/* ms until the earliest heartbeat deadline of a running child, or -1 if none. */
+static int watchdog_timeout(int64_t now)
+{
+    int64_t due = INT64_MAX;
+    for (size_t i = 0; i < NKIDS; i++)
+        if (kids[i].pid > 0 && !kids[i].hung && hb_deadline(&kids[i]) < due)
+            due = hb_deadline(&kids[i]);
     if (due == INT64_MAX)
         return -1;
     return due <= now ? 0 : (int)(due - now);
@@ -632,6 +671,11 @@ int main(int argc, char **argv)
             break;
         }
         int timeout = poll_timeout(now_ms(), stopping, stop_deadline_ms);
+        if (!stopping) { /* the next heartbeat deadline also ends the wait */
+            int wd = watchdog_timeout(now_ms());
+            if (wd >= 0 && (timeout < 0 || wd < timeout))
+                timeout = wd;
+        }
         /* Waiting for a socket: no event says "now listening", so check again shortly. */
         if (!stopping && first_started < NKIDS && (timeout < 0 || timeout > CFG_START_POLL_MS))
             timeout = CFG_START_POLL_MS;
@@ -675,6 +719,8 @@ int main(int argc, char **argv)
             else
                 read_child(who[i]);
         }
+        if (!stopping) /* nobody is killed as HUNG while stopping: the grace period applies */
+            watchdog(now_ms());
         if (!stopping) /* never start anything while stopping */
             start_due(now_ms());
         if (pfd[0].revents) { /* SIGCHLD needs nothing here: reap() at the top of the loop */

@@ -24,6 +24,11 @@
 /* Supervisor (mechanism E). DESIGN §2: backoff 1 s -> 60 s. UNMEASURED. */
 #define CFG_HEARTBEAT_PERIOD_MS  1000   /* each daemon writes one status line this often */
 #define CFG_HEARTBEAT_TIMEOUT_MS 5000
+/* Until a child's FIRST heartbeat (the hub's first one means its log replay is done), the
+ * supervisor waits this long instead. 30 s: the container replays 400k records (about 2.5 days
+ * of samples) in 0.13 s; a guess of 20x slower on the Pi 3 plus ~10 MB read from SD is about
+ * 3 s, so this leaves 10x. UNMEASURED: replace with the time measured on the Pi. */
+#define CFG_HEARTBEAT_STARTUP_MS 30000
 #define CFG_BACKOFF_MIN_MS       1000
 #define CFG_BACKOFF_MAX_MS       60000
 #define CFG_STABLE_UPTIME_MS     60000  /* backoff resets after this much uptime */
