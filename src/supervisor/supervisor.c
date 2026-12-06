@@ -7,10 +7,12 @@
  */
 #include <errno.h>
 #include <limits.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "common/exitcodes.h"
@@ -27,6 +29,7 @@ struct child {
     const char *args[ARGS_MAX + 1]; /* NULL-terminated */
     char path[PATH_MAX];
     char *argv[ARGS_MAX + 2];
+    pid_t pid; /* 0: not running */
 };
 
 static struct child kids[] = {
@@ -68,6 +71,34 @@ static int setup_children(void)
     return 0;
 }
 
+/* Exit code of a child whose execv failed (shell convention). */
+#define EXIT_EXEC_FAILED 127
+
+/* fork + execv one child. Returns 0, or -1 if fork failed (logged). */
+static int spawn(struct child *c)
+{
+    pid_t pid = fork();
+    if (pid < 0) {
+        fprintf(stderr, "supervisor: fork for %s: %s\n", c->name, strerror(errno));
+        return -1;
+    }
+    if (pid == 0) {
+        execv(c->path, c->argv);
+        fprintf(stderr, "%s: exec %s: %s\n", c->name, c->path, strerror(errno));
+        _exit(EXIT_EXEC_FAILED);
+    }
+    c->pid = pid;
+    fprintf(stderr, "supervisor: started %s pid %ld\n", c->name, (long)pid);
+    return 0;
+}
+
+static void signal_all(int sig)
+{
+    for (size_t i = 0; i < NKIDS; i++)
+        if (kids[i].pid > 0)
+            kill(kids[i].pid, sig);
+}
+
 static int usage(void)
 {
     fprintf(stderr, "usage: supervisor [-d DIR] --sim\n"
@@ -98,10 +129,14 @@ int main(int argc, char **argv)
     if (setup_children() < 0)
         return EXIT_SYSERR;
     for (size_t i = 0; i < NKIDS; i++) {
-        fprintf(stderr, "supervisor: %s:", kids[i].name);
-        for (size_t a = 0; kids[i].argv[a]; a++)
-            fprintf(stderr, " %s", kids[i].argv[a]);
-        fprintf(stderr, " (not started yet)\n");
+        if (spawn(&kids[i]) < 0) {
+            signal_all(SIGTERM);
+            return EXIT_SYSERR;
+        }
     }
+    /* Wait until every child has exited. */
+    for (;;)
+        if (wait(NULL) < 0 && errno != EINTR)
+            break;
     return EXIT_OK;
 }
