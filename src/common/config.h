@@ -32,7 +32,8 @@
 #define CFG_BACKOFF_MIN_MS       1000
 #define CFG_BACKOFF_MAX_MS       60000
 #define CFG_STABLE_UPTIME_MS     60000  /* backoff resets after this much uptime */
-#define CFG_STATUS_PERIOD_MS     60000  /* heartbeat line with RSS to plant.log */
+#define CFG_STATUS_PERIOD_MS     60000  /* soak log: one status line per process this often */
+#define CFG_STATUS_LOG_FILE      "plant.log" /* the soak log, in the data dir (text, key=value) */
 #define CFG_STOP_GRACE_MS        3000   /* SIGTERM -> SIGKILL */
 /* Start order (docs/pumpd.md): the hub starts once pumpd.sock is listening, the sampler once
  * hub.sock is bound. While waiting, the supervisor checks every CFG_START_POLL_MS; after

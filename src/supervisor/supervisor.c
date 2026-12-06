@@ -54,6 +54,7 @@
 #include "common/paths.h"
 #include "pumpd/pumpmsg.h"
 #include "supervisor/backoff.h"
+#include "supervisor/procstat.h"
 #include "supervisor/sockready.h"
 
 static char dir[PATH_MAX];
@@ -127,15 +128,22 @@ static int64_t now_ms(void)
 }
 
 /* One line on our stderr: "<time> [name] text". A single write, so lines don't mix. */
-static void emit(const char *name, const char *text, size_t len)
+/* Local wall time to the ms, "YYYY-MM-DDTHH:MM:SS.mmm", or "?". */
+static void wall_stamp(char *stamp, size_t size)
 {
     struct timespec ts;
     struct tm tm;
-    char stamp[32] = "?";
+    snprintf(stamp, size, "?");
     if (clock_gettime(CLOCK_REALTIME, &ts) == 0 && localtime_r(&ts.tv_sec, &tm)) {
-        size_t n = strftime(stamp, sizeof stamp, "%Y-%m-%dT%H:%M:%S", &tm);
-        snprintf(stamp + n, sizeof stamp - n, ".%03ld", ts.tv_nsec / 1000000);
+        size_t n = strftime(stamp, size, "%Y-%m-%dT%H:%M:%S", &tm);
+        snprintf(stamp + n, size - n, ".%03ld", ts.tv_nsec / 1000000);
     }
+}
+
+static void emit(const char *name, const char *text, size_t len)
+{
+    char stamp[32];
+    wall_stamp(stamp, sizeof stamp);
     char out[SUP_LINE_MAX + 64];
     int n = snprintf(out, sizeof out, "%s [%s] %.*s\n", stamp, name, (int)len, text);
     if (n < 0)
@@ -438,6 +446,95 @@ static int poll_timeout(int64_t now, bool stopping_now, int64_t stop_deadline)
     return due <= now ? 0 : (int)(due - now);
 }
 
+/* The soak log, DIR/plant.log: one key=value line per record, for the 48 h soak (EVALUATION.md
+ * §2). Every line starts "t=<wall time> mono_ms=<CLOCK_MONOTONIC ms> kind=..."; t is only right
+ * once NTP has set the clock (no RTC on the Pi 3), mono_ms orders lines and measures intervals
+ * across clock jumps. A child's heartbeat line is copied as is at the end, after "hb=", so
+ * everything after "hb=" is that line.
+ * No rotation: 4 lines a minute for 48 h is about 2 MB. Opened O_APPEND, one write() per line,
+ * so lines never mix. If opening or writing fails, that is said once on stderr and the soak log
+ * is skipped from then on; it never stops the supervisor. */
+static int soak_fd = -1;
+static bool soak_failed;      /* the failure has been reported */
+static int64_t sup_started_ms; /* the supervisor's own start, for its up_s */
+static uint32_t status_period_ms = CFG_STATUS_PERIOD_MS;
+static int64_t next_status_ms;
+
+static void soak_fail(const char *what)
+{
+    if (!soak_failed)
+        sup_log("soak log %s/%s: %s failed: %s; no soak log from now on (supervision goes on)",
+                dir, CFG_STATUS_LOG_FILE, what, strerror(errno));
+    soak_failed = true;
+    if (soak_fd >= 0)
+        close(soak_fd);
+    soak_fd = -1;
+}
+
+static void soak_open(void)
+{
+    char path[PATH_MAX];
+    int n = snprintf(path, sizeof path, "%s/%s", dir, CFG_STATUS_LOG_FILE);
+    if (n < 0 || (size_t)n >= sizeof path) {
+        errno = ENAMETOOLONG;
+        soak_fail("open");
+        return;
+    }
+    soak_fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (soak_fd < 0)
+        soak_fail("open");
+}
+
+static void soak_line(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void soak_line(const char *fmt, ...)
+{
+    if (soak_fd < 0)
+        return;
+    char line[SUP_LINE_MAX + HB_LINE_MAX];
+    char stamp[32];
+    wall_stamp(stamp, sizeof stamp);
+    int n = snprintf(line, sizeof line, "t=%s mono_ms=%lld ", stamp, (long long)now_ms());
+    va_list ap;
+    va_start(ap, fmt);
+    int m = vsnprintf(line + n, sizeof line - (size_t)n - 1, fmt, ap);
+    va_end(ap);
+    if (m < 0)
+        return;
+    size_t len = (size_t)n + ((size_t)m < sizeof line - (size_t)n - 1 ? (size_t)m : sizeof line - (size_t)n - 2);
+    line[len++] = '\n';
+    ssize_t w = write(soak_fd, line, len);
+    if (w != (ssize_t)len) {
+        if (w >= 0)
+            errno = EIO; /* short write: can't happen on a regular file unless the disk is full */
+        soak_fail("write");
+    }
+}
+
+/* One status line for every child and for the supervisor itself. */
+static void soak_status(int64_t now)
+{
+    long ticks_per_s = sysconf(_SC_CLK_TCK);
+    if (ticks_per_s <= 0)
+        ticks_per_s = 100;
+    for (size_t i = 0; i < NKIDS; i++) {
+        const struct child *c = &kids[i];
+        if (c->pid <= 0) {
+            soak_line("kind=status name=%s pid=0 running=0 restarts=%u", c->name, c->restarts);
+            continue;
+        }
+        int64_t ticks = proc_read_cpu_ticks(c->pid);
+        soak_line("kind=status name=%s pid=%ld running=1 up_s=%lld restarts=%u rss_kb=%ld "
+                  "cpu_ms=%lld hb_age_ms=%lld hb=%s",
+                  c->name, (long)c->pid, (long long)((now - c->started_ms) / 1000), c->restarts,
+                  proc_read_rss_kb(c->pid), ticks < 0 ? -1LL : (long long)(ticks * 1000 / ticks_per_s),
+                  c->hb_last_ms ? (long long)(now - c->hb_last_ms) : -1LL, c->hb_last);
+    }
+    int64_t ticks = proc_read_cpu_ticks(getpid());
+    soak_line("kind=status name=supervisor pid=%ld running=1 up_s=%lld restarts=0 rss_kb=%ld cpu_ms=%lld",
+              (long)getpid(), (long long)((now - sup_started_ms) / 1000), proc_read_rss_kb(getpid()),
+              ticks < 0 ? -1LL : (long long)(ticks * 1000 / ticks_per_s));
+}
+
 /* When child c is due a heartbeat: hb_startup_ms after its start until its first one (the
  * hub's first one comes only after its log replay), then hb_timeout_ms after the last one. */
 static int64_t hb_deadline(const struct child *c)
@@ -666,6 +763,10 @@ int main(int argc, char **argv)
         return EXIT_SYSERR;
     }
 
+    sup_started_ms = now_ms();
+    next_status_ms = sup_started_ms + status_period_ms;
+    soak_open();
+
     int rc = EXIT_OK;
     if (spawn(&kids[0]) < 0) /* pumpd; the others are started in order from the loop */
         return EXIT_SYSERR;
@@ -684,10 +785,14 @@ int main(int argc, char **argv)
             break;
         }
         int timeout = poll_timeout(now_ms(), stopping, stop_deadline_ms);
-        if (!stopping) { /* the next heartbeat deadline also ends the wait */
+        if (!stopping) { /* the next heartbeat deadline and status line also end the wait */
             int wd = watchdog_timeout(now_ms());
             if (wd >= 0 && (timeout < 0 || wd < timeout))
                 timeout = wd;
+            int64_t st = next_status_ms - now_ms();
+            int sd = st <= 0 ? 0 : (int)st;
+            if (timeout < 0 || sd < timeout)
+                timeout = sd;
         }
         /* Waiting for a socket: no event says "now listening", so check again shortly. */
         if (!stopping && first_started < NKIDS && (timeout < 0 || timeout > CFG_START_POLL_MS))
@@ -734,6 +839,12 @@ int main(int argc, char **argv)
         }
         if (!stopping) /* nobody is killed as HUNG while stopping: the grace period applies */
             watchdog(now_ms());
+        if (!stopping && now_ms() >= next_status_ms) {
+            soak_status(now_ms());
+            next_status_ms += status_period_ms;
+            if (next_status_ms <= now_ms()) /* fell behind (e.g. suspended): no burst of lines */
+                next_status_ms = now_ms() + status_period_ms;
+        }
         if (!stopping) /* never start anything while stopping */
             start_due(now_ms());
         if (pfd[0].revents) { /* SIGCHLD needs nothing here: reap() at the top of the loop */
@@ -746,6 +857,8 @@ int main(int argc, char **argv)
     for (size_t i = 0; i < NKIDS; i++)
         close_pipe(&kids[i]);
     sup_log("%s; exit %d", stopping ? "stopped" : "all children have exited", rc);
+    if (soak_fd >= 0)
+        close(soak_fd);
     close(sfd);
     return rc;
 }

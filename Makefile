@@ -86,7 +86,7 @@ $(BIN)/test_pump_engine: $(OBJ)/tests/test_pump_engine.o $(ENGINE_OBJS) $(PUMP_O
 $(BIN)/pumpd:       $(OBJ)/src/pumpd/pumpd.o $(OBJ)/src/pumpd/pumpmsg.o $(OBJ)/src/actuator/pump.o \
                     $(OBJ)/src/actuator/pump_simfile.o $(COMMON_OBJS)
 $(BIN)/supervisor:  $(OBJ)/src/supervisor/supervisor.o $(OBJ)/src/supervisor/backoff.o \
-                    $(OBJ)/src/supervisor/sockready.o $(COMMON_OBJS)
+                    $(OBJ)/src/supervisor/sockready.o $(OBJ)/src/supervisor/procstat.o $(COMMON_OBJS)
 $(BIN)/pumpcli:     $(OBJ)/tests/pumpcli.o $(PUMPD_OBJS) $(OBJ)/src/actuator/pump.o
 $(BIN)/test_pumpmsg: $(OBJ)/tests/test_pumpmsg.o $(PUMPD_OBJS)
 $(BIN)/test_backoff: $(OBJ)/tests/test_backoff.o $(OBJ)/src/supervisor/backoff.o
