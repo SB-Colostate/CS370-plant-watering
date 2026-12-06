@@ -42,6 +42,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/signalfd.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -50,6 +51,7 @@
 #include "common/config.h"
 #include "common/exitcodes.h"
 #include "common/paths.h"
+#include "pumpd/pumpmsg.h"
 #include "supervisor/backoff.h"
 
 static char dir[PATH_MAX];
@@ -67,10 +69,15 @@ static int64_t stop_deadline_ms;
 #define SUP_LINE_MAX 512 /* a longer line from a child is printed in pieces */
 
 /* The children, started in this order: pumpd first, so the relay is OFF before the hub runs
- * (docs/pumpd.md, "Start order"). "DIR" in args stands for the data dir. */
+ * (docs/pumpd.md, "Start order"). "DIR" in args stands for the data dir.
+ * Only the FIRST start is ordered: a child's first start waits until the socket it names in
+ * waits_for (bound by the child before it) is ready. A restart never waits, and a child dying
+ * never restarts another: the hub reconnects to a restarted pumpd by itself (docs/pumpd.md). */
 struct child {
     const char *name;               /* binary name, next to the supervisor's own */
     const char *args[ARGS_MAX + 1]; /* NULL-terminated */
+    const char *waits_for;          /* socket file in DIR, or NULL: start at once */
+    char wait_path[PATH_MAX];       /* DIR/waits_for, built exactly as the binding child does */
     char path[PATH_MAX];
     char *argv[ARGS_MAX + 2];
     pid_t pid;              /* 0: not running */
@@ -85,7 +92,7 @@ struct child {
 
 static struct child kids[] = {
     {.name = "pumpd", .args = {"--sim", "-d", "DIR"}, .err_fd = -1},
-    {.name = "hub", .args = {"-d", "DIR"}, .err_fd = -1},
+    {.name = "hub", .args = {"-d", "DIR"}, .waits_for = PUMPD_SOCK_FILE, .err_fd = -1},
     {.name = "sampler", .args = {"-d", "DIR"}, .err_fd = -1},
 };
 #define NKIDS (sizeof kids / sizeof kids[0])
@@ -160,6 +167,14 @@ static int setup_children(void)
         for (size_t j = 0; c->args[j]; j++)
             c->argv[a++] = strcmp(c->args[j], "DIR") == 0 ? dir : (char *)c->args[j];
         c->argv[a] = NULL;
+        if (c->waits_for) {
+            /* pumpd and the hub bind "%s/%s" with the same DIR string */
+            len = snprintf(c->wait_path, sizeof c->wait_path, "%s/%s", dir, c->waits_for);
+            if (len < 0 || (size_t)len >= sizeof c->wait_path) {
+                sup_log("path to %s too long", c->waits_for);
+                return -1;
+            }
+        }
         backoff_init(&c->bo, backoff_min_ms, backoff_max_ms, stable_uptime_ms);
     }
     return 0;
@@ -353,15 +368,33 @@ static void start_due(int64_t now)
 
 /* How many children have had their first start, in table order (pumpd, hub, sampler). */
 static size_t first_started;
+static int64_t wait_since_ms; /* when the wait for the next child's socket began */
 
-/* First start of the next children in table order. Returns 0, or -1 if one could not be started
- * (pipe or fork failed): like any first start, that stops the supervisor (exit 2). */
+/* Is the socket at path ready for the child that waits for it? */
+static bool socket_ready(const char *path)
+{
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISSOCK(st.st_mode);
+}
+
+/* First start of the next children in table order, each once the socket it waits for is ready.
+ * Never blocks: if a socket isn't ready, it returns and the loop checks again within
+ * CFG_START_POLL_MS. Returns 0, or -1 if a child could not be started (pipe or fork failed):
+ * like any first start, that stops the supervisor (exit 2). */
 static int start_in_order(void)
 {
     while (first_started < NKIDS) {
-        if (spawn(&kids[first_started]) < 0)
+        struct child *c = &kids[first_started];
+        if (c->waits_for) {
+            if (!socket_ready(c->wait_path))
+                return 0;
+            sup_log("%s ready after %lld ms; starting %s", c->waits_for,
+                    (long long)(now_ms() - wait_since_ms), c->name);
+        }
+        if (spawn(c) < 0)
             return -1;
         first_started++;
+        wait_since_ms = now_ms();
     }
     return 0;
 }
@@ -485,6 +518,7 @@ int main(int argc, char **argv)
     if (spawn(&kids[0]) < 0) /* pumpd; the others are started in order from the loop */
         return EXIT_SYSERR;
     first_started = 1;
+    wait_since_ms = now_ms();
 
     /* Copy the children's stderr, start the rest in order, reap them as they exit and restart
      * them after their backoff, until none is running, waiting to restart or still to start. */
@@ -498,6 +532,9 @@ int main(int argc, char **argv)
             break;
         }
         int timeout = poll_timeout(now_ms(), stopping, stop_deadline_ms);
+        /* Waiting for a socket: no event says "now listening", so check again shortly. */
+        if (!stopping && first_started < NKIDS && (timeout < 0 || timeout > CFG_START_POLL_MS))
+            timeout = CFG_START_POLL_MS;
         struct pollfd pfd[NKIDS + 1];
         struct child *who[NKIDS + 1];
         nfds_t n = 0;
