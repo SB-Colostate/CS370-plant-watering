@@ -157,6 +157,8 @@ static void emit(const char *name, const char *text, size_t len)
 }
 
 static void sup_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void soak_line(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void soak_exit(const struct child *c, int status, int64_t now, const char *then);
 static void sup_log(const char *fmt, ...)
 {
     char line[SUP_LINE_MAX];
@@ -414,6 +416,7 @@ static size_t reap(void)
             close_pipe(c);
             if (stopping) {
                 log_exit(c, status, "; not restarted (stopping)");
+                soak_exit(c, status, now_ms(), "stopping");
                 c->pid = 0;
                 continue;
             }
@@ -422,6 +425,9 @@ static size_t reap(void)
             char then[64];
             snprintf(then, sizeof then, "; restart #%u in %u ms", c->restarts + 1, delay);
             log_exit(c, status, then);
+            char soak_then[32];
+            snprintf(soak_then, sizeof soak_then, "restart_in_ms:%u", delay);
+            soak_exit(c, status, now, soak_then);
             c->restart_at_ms = now + delay; /* never slept on: see poll_timeout() */
             c->pid = 0;
         }
@@ -510,6 +516,18 @@ static void soak_line(const char *fmt, ...)
     }
 }
 
+/* "kind=exit": how child c ended (status from waitpid) and what happens next. */
+static void soak_exit(const struct child *c, int status, int64_t now, const char *then)
+{
+    char how[32] = "unknown";
+    if (WIFEXITED(status))
+        snprintf(how, sizeof how, "exited:%d", WEXITSTATUS(status));
+    else if (WIFSIGNALED(status))
+        snprintf(how, sizeof how, "signal:%d", WTERMSIG(status));
+    soak_line("kind=exit name=%s pid=%ld up_s=%lld how=%s hung=%d then=%s", c->name, (long)c->pid,
+              (long long)((now - c->started_ms) / 1000), how, c->hung ? 1 : 0, then);
+}
+
 /* One status line for every child and for the supervisor itself. */
 static void soak_status(int64_t now)
 {
@@ -552,6 +570,9 @@ static void watchdog(int64_t now)
         struct child *c = &kids[i];
         if (c->pid <= 0 || c->hung || now < hb_deadline(c))
             continue;
+        soak_line("kind=hung name=%s pid=%ld silent_ms=%lld hb_age_ms=%lld hb=%s", c->name,
+                  (long)c->pid, (long long)(now - (c->hb_last_ms ? c->hb_last_ms : c->started_ms)),
+                  c->hb_last_ms ? (long long)(now - c->hb_last_ms) : -1LL, c->hb_last);
         if (c->hb_last_ms)
             sup_log("%s HUNG (no heartbeat for %lld ms) -> SIGKILL; last heartbeat %lld ms ago: %s",
                     c->name, (long long)(now - c->hb_last_ms), (long long)(now - c->hb_last_ms),
@@ -592,8 +613,12 @@ static void start_due(int64_t now)
             uint32_t delay = backoff_next(&c->bo, 0);
             sup_log("%s: restart #%u could not be started; restart #%u in %u ms", c->name,
                     c->restarts, c->restarts + 1, delay);
+            soak_line("kind=restart name=%s pid=0 restart=%u failed=1 next_in_ms=%u", c->name,
+                      c->restarts, delay);
             c->restart_at_ms = now + delay;
+            continue;
         }
+        soak_line("kind=restart name=%s pid=%ld restart=%u", c->name, (long)c->pid, c->restarts);
     }
 }
 
