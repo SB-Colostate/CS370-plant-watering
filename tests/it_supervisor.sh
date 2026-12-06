@@ -37,6 +37,9 @@
 # 13. a stale pumpd.sock (left by a pumpd killed with -9) doesn't start the hub early: pumpd is
 #     a stand-in that waits 1.5 s, then execs the real pumpd. The hub starts only after the real
 #     pumpd's "listening on" line, at least 1.5 s after pumpd started.
+# 14. pumpd never creates its socket (a stand-in that prints "tick N" every 200 ms): after the
+#     -t start wait (CFG_TEST_START_WAIT_MS, 1000 ms) the timeout is logged once, the hub and
+#     sampler never start, the supervisor stays up and keeps relaying ticks (not blocked).
 # Every wait is bounded, so a broken supervisor fails the test instead of hanging it.
 set -eu
 BIN=${BIN:?BIN not set}
@@ -291,4 +294,29 @@ wait_until 5 '! alive "$sup"' || fail "stale run: supervisor still running 5 s a
 rc=0; wait "$sup" || rc=$?
 [ "$rc" -eq 0 ] || fail "stale run: supervisor exited $rc"
 echo "13. stale pumpd.sock: hub started ${early} ms after pumpd, after it was really listening: PASS"
+
+start_wait_ms=1000 # CFG_TEST_START_WAIT_MS (-t)
+bin7="$root/bin7"; mkdir -p "$bin7"
+cp "$BIN/supervisor" "$BIN/hub" "$BIN/sampler" "$bin7/"
+printf '#!/bin/sh\ni=0\nwhile :; do i=$((i + 1)); echo "tick $i" >&2; sleep 0.2; done\n' >"$bin7/pumpd"
+chmod +x "$bin7/pumpd"
+d7="$root/d7"; mkdir -p "$d7"
+log="$root/supervisor7.err"
+$RUNNER "$bin7/supervisor" -t -d "$d7" --sim 2>"$log" &
+sup=$!; sups="$sups $sup"
+timeout_line() { grep -F "[supervisor] $d7/pumpd.sock not ready after " "$log" || true; }
+wait_until 5 '[ -n "$(timeout_line)" ]' || fail "missing-socket run: no 'not ready' line"
+waited=$(timeout_line | sed -n 's/.* not ready after \([0-9]*\) ms: hub not started; still waiting$/\1/p')
+[ -n "$waited" ] || fail "missing-socket run: 'not ready' line not as expected: $(timeout_line)"
+[ "$waited" -ge "$start_wait_ms" ] || fail "missing-socket run: timeout logged after $waited ms (< $start_wait_ms)"
+ticks_after() { awk 'index($0, "pumpd.sock not ready after ") { on = 1; next } on && /\[pumpd\] tick / { n++ } END { print n + 0 }' "$log"; }
+wait_until 3 '[ "$(ticks_after)" -ge 5 ]' || fail "missing-socket run: pumpd's ticks not relayed after the timeout (loop blocked?)"
+alive "$sup" || fail "missing-socket run: supervisor exited after the timeout"
+[ "$(timeout_line | wc -l)" -eq 1 ] || fail "missing-socket run: timeout logged more than once"
+grep -Eq "\[supervisor\] started (hub|sampler) pid" "$log" && fail "missing-socket run: hub or sampler started without pumpd.sock"
+kill -TERM "$sup"
+wait_until 5 '! alive "$sup"' || fail "missing-socket run: supervisor still running 5 s after SIGTERM"
+rc=0; wait "$sup" || rc=$?
+[ "$rc" -eq 0 ] || fail "missing-socket run: supervisor exited $rc"
+echo "14. pumpd.sock never appears: timeout logged once after ${waited} ms, $(ticks_after) ticks relayed after it, hub and sampler never started, exit 0: PASS"
 echo "it_supervisor: PASS"
