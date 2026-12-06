@@ -52,6 +52,9 @@
 #define CFG_TEST_HEARTBEAT_STARTUP_MS 4000
 #define CFG_TEST_STATUS_PERIOD_MS     1000 /* soak log status lines, so a test sees several */
 
+/* plantweb: the read-only status page on the LAN (docs/plantweb.md). */
+#define CFG_WEB_PORT 8370
+
 /* Pump safety (CLAUDE.md hard constraint): no single pump run may exceed 10 minutes. Enforced by
  * the pump-control layer and the supervisor; the engine only refuses to ask for more.
  * Never raise without both partners agreeing. Tests may lower it (in their own params). */
