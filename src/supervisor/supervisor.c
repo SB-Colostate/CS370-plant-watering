@@ -250,16 +250,17 @@ static const char *exit_name(int code)
     }
 }
 
-static void log_exit(const struct child *c, int status)
+/* "<name> (pid N) exited 3 (EXIT_DEVICE)<then>", or "... killed by signal 9 (SIGKILL)<then>". */
+static void log_exit(const struct child *c, int status, const char *then)
 {
     if (WIFEXITED(status)) {
         int code = WEXITSTATUS(status);
-        sup_log("%s (pid %ld) exited %d (%s)", c->name, (long)c->pid, code, exit_name(code));
+        sup_log("%s (pid %ld) exited %d (%s)%s", c->name, (long)c->pid, code, exit_name(code), then);
     } else if (WIFSIGNALED(status)) {
         int sig = WTERMSIG(status);
         const char *abbrev = sigabbrev_np(sig);
-        sup_log("%s (pid %ld) killed by signal %d (SIG%s)", c->name, (long)c->pid, sig,
-                abbrev ? abbrev : "?");
+        sup_log("%s (pid %ld) killed by signal %d (SIG%s)%s", c->name, (long)c->pid, sig,
+                abbrev ? abbrev : "?", then);
     }
 }
 
@@ -290,9 +291,11 @@ static size_t reap(void)
             if (c->pid != pid)
                 continue;
             close_pipe(c);
-            log_exit(c, status);
             int64_t now = now_ms();
             uint32_t delay = backoff_next(&c->bo, (uint64_t)(now - c->started_ms));
+            char then[64];
+            snprintf(then, sizeof then, "; restart #%u in %u ms", c->restarts + 1, delay);
+            log_exit(c, status, then);
             c->restart_at_ms = now + delay; /* never slept on: see poll_timeout() */
             c->pid = 0;
         }
@@ -378,7 +381,7 @@ static void kill_rest(void)
             ;
         close_pipe(c);
         if (r == c->pid)
-            log_exit(c, status);
+            log_exit(c, status, "");
         else
             sup_log("waitpid %s (pid %ld): %s", c->name, (long)c->pid, strerror(errno));
         c->pid = 0;
