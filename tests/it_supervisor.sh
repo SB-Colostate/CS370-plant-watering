@@ -12,6 +12,9 @@
 #  6. SIGKILL fallback: a second supervisor in a new dir, hub frozen (SIGSTOP) so it can't act on
 #     SIGTERM. The hub is SIGKILLed once CFG_STOP_GRACE_MS has passed (not before), pumpd still
 #     exits 0, no child is left, the supervisor exits 0, all within the grace + 2 s.
+# Restarts, with -t (TEST ONLY short backoff: 100 ms doubling to 1000 ms, reset after 3000 ms):
+#  7. kill -9 the hub: it comes back with a new pid ("restart #1 in 100 ms") and opens its log;
+#     killed again at once (far below the stable uptime), the delay grows ("restart #2 in 200 ms")
 # Every wait is bounded, so a broken supervisor fails the test instead of hanging it.
 set -eu
 BIN=${BIN:?BIN not set}
@@ -19,8 +22,13 @@ RUNNER=${RUNNER:-}
 root=$(mktemp -d "${TMPDIR:-/tmp}/plant-sup-XXXXXX")
 d="$root/d"; mkdir -p "$d"
 log="$root/supervisor.err"
-sup=""; kids=""
-cleanup() { for p in $sup $kids; do kill -9 "$p" 2>/dev/null || true; done; rm -rf "$root"; }
+sup=""; sups=""; kids=""
+# Restarted children have pids we never saw: kill each supervisor's children, then the rest.
+cleanup() {
+    for s in $sups; do pkill -9 -P "$s" 2>/dev/null || true; done
+    for p in $sups $kids; do kill -CONT "$p" 2>/dev/null || true; kill -9 "$p" 2>/dev/null || true; done
+    rm -rf "$root"
+}
 trap cleanup EXIT
 fail() { echo "FAIL: $*"; echo "--- $log"; tail -n 30 "$log"; exit 1; }
 wait_until() { n=$(( $1 * 20 )); shift; while ! eval "$1"; do n=$((n - 1)); [ $n -gt 0 ] || return 1; sleep 0.05; done; }
@@ -29,7 +37,7 @@ alive() { kill -0 "$1" 2>/dev/null; }
 child_pid() { sed -n "s/.*\[supervisor\] started $1 pid \([0-9]*\)\$/\1/p" "$log" | tail -n 1; }
 
 $RUNNER "$BIN/supervisor" -d "$d" --sim 2>"$log" &
-sup=$!
+sup=$!; sups="$sups $sup"
 wait_until 10 '[ -S "$d/pumpd.sock" ] && [ -S "$d/hub.sock" ]' || fail "pumpd and hub did not start"
 pp=$(child_pid pumpd); hp=$(child_pid hub); sp=$(child_pid sampler)
 kids="$pp $hp $sp"
@@ -78,14 +86,14 @@ rc=0; wait "$sup" || rc=$?
 for p in $kids; do alive "$p" && fail "child pid $p still running after the supervisor exited"; done
 grep -q "\[supervisor\] pumpd (pid $pp) exited 0 (EXIT_OK)" "$log" || fail "pumpd did not exit 0 on SIGTERM"
 grep -q "\[supervisor\] hub (pid $hp) exited 0 (EXIT_OK)" "$log" || fail "hub did not exit 0 on SIGTERM"
-grep -Eq "still running: SIGKILL|killed by signal" "$log" && fail "a child had to be killed"
+grep -Eq "still running: SIGKILL|killed by signal 9" "$log" && fail "a child had to be SIGKILLed"
 [ "$(cat "$d/pump.sim")" = "0" ] || fail "relay file not OFF: $(cat "$d/pump.sim")"
 echo "5. SIGTERM: children stopped cleanly, supervisor exit 0, relay OFF: PASS"
 grace_ms=3000 # CFG_STOP_GRACE_MS
 d2="$root/d2"; mkdir -p "$d2"
 log="$root/supervisor2.err"   # child_pid and fail() use $log
 $RUNNER "$BIN/supervisor" -d "$d2" --sim 2>"$log" &
-sup=$!
+sup=$!; sups="$sups $sup"
 wait_until 10 '[ -S "$d2/pumpd.sock" ] && [ -S "$d2/hub.sock" ]' || fail "second run: pumpd and hub did not start"
 pp=$(child_pid pumpd); hp=$(child_pid hub); sp=$(child_pid sampler)
 kids="$kids $pp $hp $sp"
@@ -103,4 +111,39 @@ grep -q "\[supervisor\] hub (pid $hp) killed by signal 9 (SIGKILL)" "$log" || fa
 grep -q "\[supervisor\] pumpd (pid $pp) exited 0 (EXIT_OK)" "$log" || fail "pumpd did not exit 0 on SIGTERM"
 for p in "$pp" "$hp" "$sp"; do alive "$p" && fail "child pid $p still running after the supervisor exited"; done
 echo "6. frozen hub SIGKILLed after the grace period, supervisor exit 0 after $ms ms: PASS"
+min_ms=100 # CFG_TEST_BACKOFF_MIN_MS (-t)
+d3="$root/d3"; mkdir -p "$d3"
+log="$root/supervisor3.err"
+$RUNNER "$BIN/supervisor" -t -d "$d3" --sim 2>"$log" &
+sup=$!; sups="$sups $sup"
+wait_until 10 '[ -S "$d3/pumpd.sock" ] && [ -S "$d3/hub.sock" ]' || fail "restart run: pumpd and hub did not start"
+grep -q "TEST TIMINGS (-t)" "$log" || fail "-t did not log its TEST TIMINGS line"
+# the delay logged for restart #N of the hub that had pid P
+hub_delay() { sed -n "s/.*\[supervisor\] hub (pid $1) killed by signal 9 (SIGKILL); restart #$2 in \([0-9]*\) ms\$/\1/p" "$log"; }
+hub_logs() { grep -c "\[hub\] hub: log " "$log" || true; }
+# a "hub: log" line after the line that started hub pid $1, so that hub really opened its log
+opened_log() { awk -v s="[supervisor] started hub pid $1" 'index($0, s) { on = 1 } on && /\[hub\] hub: log / { f = 1 } END { exit !f }' "$log"; }
+h1=$(child_pid hub); kids="$kids $h1"
+wait_until 5 '[ "$(hub_logs)" -ge 1 ]' || fail "restart run: hub did not open its log"
+kill -9 "$h1"
+wait_until 5 '[ -n "$(hub_delay "$h1" 1)" ]' || fail "hub kill -9 not logged as '... restart #1 in N ms'"
+d1=$(hub_delay "$h1" 1)
+[ "$d1" -eq "$min_ms" ] || fail "first hub restart delay $d1 ms, expected $min_ms"
+wait_until 5 '[ "$(child_pid hub)" != "$h1" ]' || fail "hub not restarted after kill -9"
+h2=$(child_pid hub); kids="$kids $h2"
+alive "$h2" || fail "restarted hub (pid $h2) not running"
+kill -9 "$h2" # at once: far below the stable uptime, so the delay must grow
+wait_until 5 '[ -n "$(hub_delay "$h2" 2)" ]' || fail "second hub kill not logged as '... restart #2 in N ms'"
+d2=$(hub_delay "$h2" 2)
+[ "$d2" -gt "$d1" ] || fail "hub restart delay did not grow: $d1 ms, then $d2 ms"
+wait_until 5 '[ "$(child_pid hub)" != "$h2" ]' || fail "hub not restarted after the second kill -9"
+h3=$(child_pid hub); kids="$kids $h3"
+wait_until 5 'opened_log "$h3"' || fail "restarted hub (pid $h3) did not open its log"
+alive "$h3" || fail "hub (pid $h3) not running after its second restart"
+echo "7. kill -9 hub: back as pid $h2 (restart #1 in $d1 ms); killed again at once: back as pid $h3 (restart #2 in $d2 ms): PASS"
+
+kill -TERM "$sup"
+wait_until 5 '! alive "$sup"' || fail "restart run: supervisor still running 5 s after SIGTERM"
+rc=0; wait "$sup" || rc=$?
+[ "$rc" -eq 0 ] || fail "restart run: supervisor exited $rc"
 echo "it_supervisor: PASS"
