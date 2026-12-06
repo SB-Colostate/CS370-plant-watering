@@ -9,6 +9,12 @@
  * stderr as "<local time to the ms> [<child>] <line>"; its own lines use [supervisor]. The time
  * is CLOCK_REALTIME: the Pi 3 has no RTC, so it is only right once NTP (or a person) has set the
  * clock after boot.
+ *
+ * Children are reaped with waitpid(WNOHANG) when SIGCHLD arrives. SIGCHLD is blocked and read
+ * from a signalfd in the same poll() as the stderr pipes: no handler code, no async-signal-safety
+ * or EINTR to worry about. A blocked mask survives execv, so each child restores the original
+ * mask before exec; otherwise its own signal handlers would never run.
+ * How each child exited is logged with the names in common/exitcodes.h, or the signal.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -19,6 +25,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/signalfd.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -122,6 +129,8 @@ static int setup_children(void)
 /* Exit code of a child whose execv failed (shell convention). */
 #define EXIT_EXEC_FAILED 127
 
+static sigset_t orig_mask; /* the mask we started with; children get it back before exec */
+
 /* fork + execv one child, its stderr going to a new pipe. Every fd the supervisor holds is
  * O_CLOEXEC, so the child starts with only 0, 1 and 2. Returns 0, or -1 (logged). */
 static int spawn(struct child *c)
@@ -139,6 +148,7 @@ static int spawn(struct child *c)
         return -1;
     }
     if (pid == 0) {
+        sigprocmask(SIG_SETMASK, &orig_mask, NULL);
         if (dup2(p[1], STDERR_FILENO) < 0) /* dup2 clears O_CLOEXEC on fd 2 */
             _exit(EXIT_EXEC_FAILED);
         execv(c->path, c->argv);
@@ -192,6 +202,69 @@ static void read_child(struct child *c)
     }
 }
 
+static const char *exit_name(int code)
+{
+    switch (code) {
+    case EXIT_OK: return "EXIT_OK";
+    case EXIT_USAGE: return "EXIT_USAGE";
+    case EXIT_SYSERR: return "EXIT_SYSERR";
+    case EXIT_DEVICE: return "EXIT_DEVICE";
+    case EXIT_CORRUPT: return "EXIT_CORRUPT";
+    case EXIT_EXEC_FAILED: return "exec failed";
+    default: return "unknown code";
+    }
+}
+
+static void log_exit(const struct child *c, int status)
+{
+    if (WIFEXITED(status)) {
+        int code = WEXITSTATUS(status);
+        sup_log("%s (pid %ld) exited %d (%s)", c->name, (long)c->pid, code, exit_name(code));
+    } else if (WIFSIGNALED(status)) {
+        int sig = WTERMSIG(status);
+        const char *abbrev = sigabbrev_np(sig);
+        sup_log("%s (pid %ld) killed by signal %d (SIG%s)", c->name, (long)c->pid, sig,
+                abbrev ? abbrev : "?");
+    }
+}
+
+/* Read what is left in a child's pipe and close it. */
+static void close_pipe(struct child *c)
+{
+    if (c->err_fd < 0)
+        return;
+    read_child(c);
+    if (c->err_fd >= 0) { /* someone else still holds the write end: stop reading anyway */
+        if (c->len > 0)
+            emit(c->name, c->buf, c->len);
+        c->len = 0;
+        close(c->err_fd);
+        c->err_fd = -1;
+    }
+}
+
+/* Reap every child that has exited, without blocking. Its last stderr lines are printed before
+ * the line saying how it exited. Returns how many children are still running. */
+static size_t reap(void)
+{
+    int status;
+    pid_t pid;
+    while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
+        for (size_t i = 0; i < NKIDS; i++) {
+            struct child *c = &kids[i];
+            if (c->pid != pid)
+                continue;
+            close_pipe(c);
+            log_exit(c, status);
+            c->pid = 0; /* no restart yet: the next PR */
+        }
+    }
+    size_t running = 0;
+    for (size_t i = 0; i < NKIDS; i++)
+        running += kids[i].pid > 0;
+    return running;
+}
+
 static void signal_all(int sig)
 {
     for (size_t i = 0; i < NKIDS; i++)
@@ -228,25 +301,41 @@ int main(int argc, char **argv)
     }
     if (setup_children() < 0)
         return EXIT_SYSERR;
+
+    /* Block SIGCHLD before the first fork so none is missed; it is read from sfd. */
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGCHLD);
+    if (sigprocmask(SIG_BLOCK, &mask, &orig_mask) < 0) {
+        sup_log("sigprocmask: %s", strerror(errno));
+        return EXIT_SYSERR;
+    }
+    int sfd = signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK);
+    if (sfd < 0) {
+        sup_log("signalfd: %s", strerror(errno));
+        return EXIT_SYSERR;
+    }
+
     for (size_t i = 0; i < NKIDS; i++) {
         if (spawn(&kids[i]) < 0) {
             signal_all(SIGTERM);
             return EXIT_SYSERR;
         }
     }
-    /* Copy the children's stderr until every pipe is closed, then wait for the children. */
-    for (;;) {
-        struct pollfd pfd[NKIDS];
-        struct child *who[NKIDS];
+
+    /* Copy the children's stderr and reap them as they exit, until none is left. */
+    while (reap() > 0) {
+        struct pollfd pfd[NKIDS + 1];
+        struct child *who[NKIDS + 1];
         nfds_t n = 0;
+        pfd[n] = (struct pollfd){.fd = sfd, .events = POLLIN};
+        who[n++] = NULL;
         for (size_t i = 0; i < NKIDS; i++) {
             if (kids[i].err_fd >= 0) {
                 pfd[n] = (struct pollfd){.fd = kids[i].err_fd, .events = POLLIN};
                 who[n++] = &kids[i];
             }
         }
-        if (n == 0)
-            break;
         if (poll(pfd, n, -1) < 0) {
             if (errno == EINTR)
                 continue;
@@ -254,12 +343,18 @@ int main(int argc, char **argv)
             signal_all(SIGTERM);
             return EXIT_SYSERR;
         }
-        for (nfds_t i = 0; i < n; i++)
+        for (nfds_t i = 1; i < n; i++)
             if (pfd[i].revents)
                 read_child(who[i]);
+        if (pfd[0].revents) { /* SIGCHLD: reap() at the top of the loop */
+            struct signalfd_siginfo si;
+            while (read(sfd, &si, sizeof si) == (ssize_t)sizeof si)
+                ;
+        }
     }
-    for (;;)
-        if (wait(NULL) < 0 && errno != EINTR)
-            break;
+    for (size_t i = 0; i < NKIDS; i++)
+        close_pipe(&kids[i]);
+    sup_log("all children have exited");
+    close(sfd);
     return EXIT_OK;
 }
