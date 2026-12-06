@@ -64,6 +64,9 @@
 /* Log records read per pass of the loop. A long log (48 h is ~300k records) is caught up over
  * several passes, so the loop keeps serving and beating meanwhile. UNMEASURED on the Pi. */
 #define CFG_WEB_READ_CHUNK        20000
+/* Process rows come from the end of the soak log (plant.log): this many bytes, about 10 min of
+ * status rounds. */
+#define CFG_WEB_PROC_TAIL_BYTES   16384
 
 /* Pump safety (CLAUDE.md hard constraint): no single pump run may exceed 10 minutes. Enforced by
  * the pump-control layer and the supervisor; the engine only refuses to ask for more.

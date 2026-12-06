@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -24,6 +25,7 @@ static void reset(struct webstate *ws)
     ws->next = ws->total = 0;
     ws->stuck = false;
     ws->have_soil = ws->have_level = ws->have_phase = ws->have_blocks = ws->have_lock = false;
+    ws->have_intent = ws->have_result = false;
     struct eng_params p;
     eng_params_default(&p);
     ws->eng_ok = eng_init(&ws->e, &p, web_mono_ns()) == 0;
@@ -78,9 +80,16 @@ static void apply(struct webstate *ws, const struct record *r)
         case REC_EV_START: ws->have_phase = ws->have_blocks = false; break;
         case REC_EV_PHASE: ws->phase = *r, ws->have_phase = true; break;
         case REC_EV_BLOCKS: ws->blocks = *r, ws->have_blocks = true; break;
+        case REC_EV_WATER_INTENT: ws->intent = *r, ws->have_intent = true, ws->have_result = false; break;
+        case REC_EV_DIAG:
+            if (ws->have_intent && !ws->have_result)
+                ws->result = *r, ws->have_result = true;
+            break;
         case REC_EV_LOCKOUT:
             if (!ws->have_lock)
                 ws->lock = *r, ws->have_lock = true; /* the engine keeps the first reason */
+            if (ws->have_intent && !ws->have_result)
+                ws->result = *r, ws->have_result = true;
             break;
         }
     }
@@ -185,4 +194,119 @@ void webstate_engine(const struct webstate *ws, int hub, struct web_engine *out)
     out->locked = eng_phase(&e) == ENG_LOCKOUT && !out->in_progress;
     if (!out->locked)
         out->why = ENG_LOCK_NONE;
+}
+
+/* ---------------------------------------------------------------- processes, from plant.log */
+
+/* The value of " key=" in line (cut at the first space) into out. false if it isn't there. */
+static bool field(const char *line, const char *key, char *out, size_t n)
+{
+    char pat[32];
+    snprintf(pat, sizeof pat, " %s=", key);
+    const char *p = strstr(line, pat);
+    if (!p)
+        return false;
+    p += strlen(pat);
+    size_t len = strcspn(p, " ");
+    if (len >= n)
+        len = n - 1;
+    memcpy(out, p, len);
+    out[len] = '\0';
+    return true;
+}
+
+static long long field_ll(const char *line, const char *key, long long dflt)
+{
+    char v[32];
+    return field(line, key, v, sizeof v) ? strtoll(v, NULL, 10) : dflt;
+}
+
+/* One soak log line, in order. Only the supervisor's own fields: the child's heartbeat after
+ * " hb=" is cut off first, since it has keys of its own (pid=...). */
+static void proc_line(char *line, struct web_proc procs[WEB_NPROCS])
+{
+    char *hb = strstr(line, " hb=");
+    if (hb)
+        *hb = '\0';
+    char kind[16], name[16];
+    if (!field(line, "kind", kind, sizeof kind))
+        return;
+    if (strcmp(kind, "start") == 0) { /* a new supervisor run: forget the old one */
+        for (int i = 0; i < WEB_NPROCS; i++)
+            procs[i].seen = false;
+        return;
+    }
+    if (!field(line, "name", name, sizeof name))
+        return;
+    struct web_proc *p = NULL;
+    for (int i = 0; i < WEB_NPROCS; i++)
+        if (strcmp(procs[i].name, name) == 0)
+            p = &procs[i];
+    if (!p)
+        return; /* the supervisor's own row, or a name this page doesn't show */
+    long long ms = field_ll(line, "mono_ms", -1);
+    if (strcmp(kind, "status") == 0) {
+        if (!p->seen)
+            p->how[0] = '\0';
+        p->running = field_ll(line, "running", 0) == 1;
+        p->up_s = field_ll(line, "up_s", 0);
+        p->restarts = (unsigned)field_ll(line, "restarts", 0);
+        p->restarting = !p->running && p->restarting;
+    } else if (strcmp(kind, "exit") == 0) {
+        char then[32] = "";
+        p->running = false;
+        if (!field(line, "how", p->how, sizeof p->how))
+            p->how[0] = '\0';
+        field(line, "then", then, sizeof then);
+        p->restarting = strncmp(then, "restart", 7) == 0;
+        p->up_s = field_ll(line, "up_s", 0);
+    } else if (strcmp(kind, "restart") == 0) {
+        p->running = true;
+        p->restarting = false;
+        p->up_s = 0;
+        p->restarts = (unsigned)field_ll(line, "restart", p->restarts);
+    } else {
+        return; /* kind=hung: the exit line that follows says the rest */
+    }
+    p->seen = true;
+    p->line_ms = ms;
+}
+
+bool web_procs_read(const char *dir, struct web_proc procs[WEB_NPROCS])
+{
+    static const char *const names[WEB_NPROCS] = {"pumpd", "hub", "sampler", "plantweb"};
+    for (int i = 0; i < WEB_NPROCS; i++)
+        procs[i] = (struct web_proc){.name = names[i]};
+    char path[PATH_MAX];
+    if (snprintf(path, sizeof path, "%s/%s", dir, CFG_STATUS_LOG_FILE) >= (int)sizeof path)
+        return false;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return false;
+    static char buf[CFG_WEB_PROC_TAIL_BYTES + 1];
+    struct stat st;
+    ssize_t got = -1;
+    off_t off = 0;
+    if (fstat(fd, &st) == 0) {
+        off = st.st_size > CFG_WEB_PROC_TAIL_BYTES ? st.st_size - CFG_WEB_PROC_TAIL_BYTES : 0;
+        got = pread(fd, buf, CFG_WEB_PROC_TAIL_BYTES, off);
+    }
+    close(fd);
+    if (got < 0)
+        return true; /* there, but unreadable: every row shows as not seen */
+    buf[got] = '\0';
+    char *line = buf;
+    if (off > 0) { /* the first line is cut: skip it */
+        char *nl = strchr(buf, '\n');
+        line = nl ? nl + 1 : buf + got;
+    }
+    while (*line) {
+        char *nl = strchr(line, '\n');
+        if (!nl)
+            break; /* a line still being written */
+        *nl = '\0';
+        proc_line(line, procs);
+        line = nl + 1;
+    }
+    return true;
 }

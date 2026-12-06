@@ -32,6 +32,9 @@ struct webstate {
      * only on change and are not durable, so older ones belong to an earlier hub run. */
     struct record soil, level, phase, blocks, lock;
     bool have_soil, have_level, have_phase, have_blocks, have_lock;
+    /* The last watering: its WATER_INTENT, and the DIAG or LOCKOUT that closed it. */
+    struct record intent, result;
+    bool have_intent, have_result;
 };
 
 /* The engine state, finished from the replay (the same rules as plantctl status). */
@@ -52,6 +55,23 @@ bool webstate_caught_up(const struct webstate *ws);
 /* hub: store_locked() of the data dir (1: a hub is running). */
 void webstate_engine(const struct webstate *ws, int hub, struct web_engine *out);
 void webstate_close(struct webstate *ws);
+
+/* One process, from the soak log (DIR/plant.log, written by the supervisor; EVALUATION.md §2). */
+struct web_proc {
+    const char *name;
+    bool seen;           /* has a line in the part of plant.log read (since its last kind=start) */
+    bool running;
+    long long line_ms;   /* mono_ms of its latest line (the supervisor's CLOCK_MONOTONIC) */
+    long long up_s;      /* uptime at that line */
+    unsigned restarts;
+    char how[32];        /* how it last exited, e.g. "signal:9" ("" if it hasn't) */
+    bool restarting;     /* exited, and a restart is pending */
+};
+#define WEB_NPROCS 4 /* pumpd, hub, sampler, plantweb */
+
+/* Fills procs from the last CFG_WEB_PROC_TAIL_BYTES of DIR/plant.log. Returns false if there is
+ * no plant.log (not started by the supervisor). */
+bool web_procs_read(const char *dir, struct web_proc procs[WEB_NPROCS]);
 
 /* CLOCK_MONOTONIC now, in ns: the clock records are stamped with. */
 uint64_t web_mono_ns(void);

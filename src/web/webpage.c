@@ -115,6 +115,20 @@ static const char *phase_text(int32_t phase)
     }
 }
 
+static const char *diag_text(int32_t d)
+{
+    switch (d) {
+    case ENG_DIAG_OK: return "water arrived: tank dropped and soil got wetter";
+    case ENG_DIAG_PUMP_NO_FLOW: return "neither the tank nor the soil changed";
+    case ENG_DIAG_LEAK_OR_PROBE_OUT: return "tank dropped but the soil didn't get wetter";
+    case ENG_DIAG_LEVEL_NOT_TRACKING: return "soil got wetter but the tank didn't drop";
+    case ENG_DIAG_INCONCLUSIVE: return "changes too small to call";
+    case ENG_DIAG_CHANNELING: return "channeling";
+    case ENG_DIAG_CANCELLED: return "cancelled before the pump ran";
+    default: return "unknown diagnosis";
+    }
+}
+
 /* ---------------------------------------------------------------- the banner */
 
 /* The banner, most serious first. Green OK only when everything says so: a hub running, no
@@ -194,6 +208,73 @@ static void sensor_card(struct out *o, const char *title, const struct record *r
     put(o, "<p class=\"small\">%s</p></section>\n", age);
 }
 
+/* The last watering: when, the dose asked for, and how it was judged. */
+static void watering_card(struct out *o, const struct webstate *ws, uint64_t now_ns)
+{
+    char when[32], age[32];
+    put(o, "<section class=\"card\"><h2>Last watering</h2>");
+    if (!ws->have_intent) {
+        put(o, "<div class=\"big\">none yet</div></section>\n");
+        return;
+    }
+    fmt_wall(ws->intent.wall_s, when, sizeof when);
+    fmt_age(age_ms(&ws->intent, now_ns), age, sizeof age);
+    put(o, "<div class=\"big\">%d.%d s <span class=\"unit\">dose asked for</span></div>"
+           "<p class=\"small\">%s, %s</p>", ws->intent.value / 1000, ws->intent.value % 1000 / 100,
+        when, age);
+    if (!ws->have_result)
+        put(o, "<p>No result yet.</p>");
+    else if (REC_EVENT_KIND(ws->result.flags) == REC_EV_DIAG)
+        put(o, "<p><b>%s</b>: %s</p>", eng_diag_name((enum eng_diag)ws->result.value),
+            diag_text(ws->result.value));
+    else
+        put(o, "<p><b>LOCKOUT %s</b></p>", eng_lock_name((enum eng_lock)ws->result.value));
+    put(o, "</section>\n");
+}
+
+/* One row per process, from plant.log. Uptime is counted on from the line it came from, since
+ * the supervisor writes status lines only every CFG_STATUS_PERIOD_MS. */
+static void procs_card(struct out *o, const struct webstate *ws, uint64_t now_ns)
+{
+    struct web_proc procs[WEB_NPROCS];
+    bool have = web_procs_read(ws->dir, procs);
+    long long now_ms = (long long)(now_ns / 1000000u);
+    put(o, "<section class=\"card wide\"><h2>Processes</h2>");
+    if (!have) {
+        put(o, "<p class=\"small\">No %s: not started by the supervisor.</p></section>\n",
+            CFG_STATUS_LOG_FILE);
+        return;
+    }
+    put(o, "<table><tr><th>Process</th><th>State</th><th>Up</th><th>Restarts</th><th>As of</th></tr>");
+    for (int i = 0; i < WEB_NPROCS; i++) {
+        const struct web_proc *p = &procs[i];
+        if (!p->seen) {
+            put(o, "<tr><td>%s</td><td colspan=\"4\">not in %s</td></tr>", p->name, CFG_STATUS_LOG_FILE);
+            continue;
+        }
+        long long ago = p->line_ms >= 0 && p->line_ms <= now_ms ? now_ms - p->line_ms : -1;
+        char up[32] = "&ndash;", asof[32];
+        if (p->running) {
+            long long s = p->up_s + (ago > 0 ? ago / 1000 : 0);
+            if (s < 60)
+                snprintf(up, sizeof up, "%lld s", s);
+            else if (s < 3600)
+                snprintf(up, sizeof up, "%lld min", s / 60);
+            else
+                snprintf(up, sizeof up, "%lld h %lld min", s / 3600, s % 3600 / 60);
+        }
+        fmt_age(ago, asof, sizeof asof);
+        put(o, "<tr><td>%s</td><td>", p->name);
+        if (p->running)
+            put(o, "<span class=\"dot on\"></span>running");
+        else
+            put(o, "<span class=\"dot off\"></span>%s%s%s", p->how[0] ? "exited " : "stopped", p->how,
+                p->restarting ? ", restarting" : "");
+        put(o, "</td><td>%s</td><td>%u</td><td>%s</td></tr>", up, p->restarts, asof);
+    }
+    put(o, "</table></section>\n");
+}
+
 static const char style[] =
     ":root{color-scheme:dark}"
     "body{margin:0;padding:16px;background:#0f1216;color:#e6edf3;"
@@ -212,6 +293,11 @@ static const char style[] =
     ".big{font-size:2.6rem;font-weight:650;line-height:1.15}"
     ".unit{font-size:1rem;font-weight:400;color:#9ba7b4}"
     ".small{margin:.3rem 0 0;color:#9ba7b4;font-size:.9rem}"
+    "table{width:100%;border-collapse:collapse;font-size:.95rem}"
+    "th{text-align:left;font-weight:500;color:#9ba7b4;padding:4px 8px 4px 0}"
+    "td{padding:6px 8px 6px 0;border-top:1px solid #2d333b}"
+    ".dot{display:inline-block;width:.6em;height:.6em;border-radius:50%;margin-right:.4em}"
+    ".on{background:#3fb950}.off{background:#f85149}"
     "footer{color:#7d8590;font-size:.85rem;padding:4px 4px 12px}";
 
 size_t web_render(char *buf, size_t n, const struct webstate *ws)
@@ -224,6 +310,8 @@ size_t web_render(char *buf, size_t n, const struct webstate *ws)
     banner(&o, ws, now_ns);
     sensor_card(&o, "Soil", &ws->soil, ws->have_soil, now_ns);
     sensor_card(&o, "Tank", &ws->level, ws->have_level, now_ns);
+    watering_card(&o, ws, now_ns);
+    procs_card(&o, ws, now_ns);
 
     char updated[32];
     time_t t = time(NULL);
