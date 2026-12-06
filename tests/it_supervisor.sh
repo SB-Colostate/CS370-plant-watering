@@ -40,6 +40,9 @@
 # 14. pumpd never creates its socket (a stand-in that prints "tick N" every 200 ms): after the
 #     -t start wait (CFG_TEST_START_WAIT_MS, 1000 ms) the timeout is logged once, the hub and
 #     sampler never start, the supervisor stays up and keeps relaying ticks (not blocked).
+# 15. SIGTERM while the hub's first start still waits for pumpd.sock (same stand-in, before the
+#     timeout): the hub and sampler are logged as never started, nothing is started after the
+#     SIGTERM, the supervisor exits 0 within 2 s and no child is left.
 # Every wait is bounded, so a broken supervisor fails the test instead of hanging it.
 set -eu
 BIN=${BIN:?BIN not set}
@@ -319,4 +322,24 @@ wait_until 5 '! alive "$sup"' || fail "missing-socket run: supervisor still runn
 rc=0; wait "$sup" || rc=$?
 [ "$rc" -eq 0 ] || fail "missing-socket run: supervisor exited $rc"
 echo "14. pumpd.sock never appears: timeout logged once after ${waited} ms, $(ticks_after) ticks relayed after it, hub and sampler never started, exit 0: PASS"
+
+d8="$root/d8"; mkdir -p "$d8"
+log="$root/supervisor8.err"
+$RUNNER "$bin7/supervisor" -t -d "$d8" --sim 2>"$log" &
+sup=$!; sups="$sups $sup"
+wait_until 5 'grep -q "\[pumpd\] tick 2\$" "$log"' || fail "wait-SIGTERM run: stand-in pumpd not running"
+pp=$(child_pid pumpd); kids="$kids $pp"
+kill -TERM "$sup"
+wait_until 2 '! alive "$sup"' || fail "wait-SIGTERM run: supervisor still running 2 s after SIGTERM"
+rc=0; wait "$sup" || rc=$?
+[ "$rc" -eq 0 ] || fail "wait-SIGTERM run: supervisor exited $rc"
+grep -q "\[supervisor\] SIGTERM: " "$log" || fail "wait-SIGTERM run: no SIGTERM line"
+grep -F "pumpd.sock not ready after " "$log" && fail "wait-SIGTERM run: the SIGTERM came after the timeout; test too slow to check this"
+grep -q "\[supervisor\] hub: never started (stopping)" "$log" || fail "wait-SIGTERM run: no 'hub: never started' line"
+grep -q "\[supervisor\] sampler: never started (stopping)" "$log" || fail "wait-SIGTERM run: no 'sampler: never started' line"
+grep -Eq "\[supervisor\] started (hub|sampler) pid" "$log" && fail "wait-SIGTERM run: hub or sampler was started"
+awk 'index($0, "[supervisor] SIGTERM: ") { on = 1; next } on && /\[supervisor\] started / { bad = 1 } END { exit bad }' "$log" ||
+    fail "wait-SIGTERM run: a child was started after SIGTERM"
+alive "$pp" && fail "wait-SIGTERM run: pumpd (pid $pp) still running"
+echo "15. SIGTERM during the start wait: hub and sampler never started, nothing started after it, exit 0: PASS"
 echo "it_supervisor: PASS"
