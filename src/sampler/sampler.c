@@ -2,10 +2,12 @@
  * Exits EXIT_DEVICE on EOF/EIO (unplug) or when no valid frame arrives in time. */
 #include <errno.h>
 #include <fcntl.h>
+#include <getopt.h>
 #include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -15,6 +17,7 @@
 
 #include "common/config.h"
 #include "common/exitcodes.h"
+#include "common/heartbeat.h"
 #include "common/msg.h"
 #include "common/paths.h"
 #include "sampler/parse.h"
@@ -98,7 +101,8 @@ static void handle_line(struct sampler *sp, const char *line, size_t len, uint64
 
 static void usage(void)
 {
-    fprintf(stderr, "usage: sampler [-D device] [-d datadir] [-p]   (-p: print readings, don't send)\n");
+    fprintf(stderr, "usage: sampler [-D device] [-d datadir] [-p] [--heartbeat-fd N]   (-p: print "
+                    "readings, don't send)\n");
 }
 
 int main(int argc, char **argv)
@@ -106,12 +110,26 @@ int main(int argc, char **argv)
     const char *dev = CFG_SERIAL_DEV;
     char dir[PATH_MAX] = "";
     struct sampler sp = {.sock = -1, .pid = (uint32_t)getpid()};
-    int opt;
-    while ((opt = getopt(argc, argv, "D:d:p")) != -1) {
+    int opt, hb_fd = -1;
+    /* --heartbeat-fd N: the same flag as pumpd's and the hub's. */
+    static const struct option longopts[] = {{"heartbeat-fd", required_argument, NULL, 'H'},
+                                             {NULL, 0, NULL, 0}};
+    while ((opt = getopt_long(argc, argv, "D:d:p", longopts, NULL)) != -1) {
         switch (opt) {
         case 'D': dev = optarg; break;
         case 'd': snprintf(dir, sizeof dir, "%s", optarg); break;
         case 'p': sp.print_only = 1; break;
+        case 'H': {
+            char *end;
+            errno = 0;
+            long v = strtol(optarg, &end, 10);
+            if (errno || end == optarg || *end || v < 3 || v > INT_MAX || fcntl((int)v, F_GETFD) < 0) {
+                fprintf(stderr, "sampler: --heartbeat-fd must be an open fd >= 3\n");
+                return EXIT_USAGE;
+            }
+            hb_fd = (int)v;
+            break;
+        }
         default: usage(); return EXIT_USAGE;
         }
     }
@@ -123,6 +141,14 @@ int main(int argc, char **argv)
     struct sigaction sa = {.sa_handler = on_signal}; /* no SA_RESTART: poll returns EINTR */
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
+    /* A heartbeat write to a pipe whose reader is gone must fail with EPIPE, not kill us. */
+    struct sigaction ign = {.sa_handler = SIG_IGN};
+    sigaction(SIGPIPE, &ign, NULL);
+    struct hb hb;
+    if (hb_init(&hb, hb_fd) < 0) {
+        fprintf(stderr, "sampler: --heartbeat-fd %d: not usable\n", hb_fd);
+        return EXIT_USAGE;
+    }
 
     if (!sp.print_only) {
         sp.hub.sun_family = AF_UNIX;
