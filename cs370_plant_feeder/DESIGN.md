@@ -47,7 +47,7 @@ We implement **D** and **E** from the Section 3.2 menu. A stretch goal is **C**.
 - **Measured by:** batching vs. fsync cost; recovery after power pulls mid-write (§6).
 
 ### E — Multi-process architecture with a supervisor
-- **Component:** `src/supervisor/` (M5: start/stop/logging and restarts with backoff; no heartbeats yet), `src/sampler/` (one process for both Uno sensors at M3), `src/hub/`. The sampler sends data to the hub over a Unix domain datagram socket (`struct plant_msg` in `src/common/msg.h`).
+- **Component:** `src/supervisor/` (M5: start/stop/logging, restarts with backoff, and start order: pumpd, then the hub once `pumpd.sock` is listening, then the sampler once `hub.sock` is bound, read from `/proc/net/unix`; only the first start is ordered; no heartbeats yet), `src/sampler/` (one process for both Uno sensors at M3), `src/hub/`. The sampler sends data to the hub over a Unix domain datagram socket (`struct plant_msg` in `src/common/msg.h`).
 - **Why the user needs it:** the likely failures are hardware: the USB-serial link resets, a probe gets knocked out, a jumper works loose. A hung serial read must not freeze the pump logic. One process per sensor means a dead sensor costs only its own data: the hub marks it STALE and **stops watering** instead of guessing. Restarts back off exponentially (1 s → 60 s) so an unplugged sensor can't cause a restart storm.
 - **Measured by:** `kill -9` and unplug trials: detection latency, recovery time, samples lost (§6).
 
@@ -163,7 +163,7 @@ Updated at M3 to show who actually wrote each part. The M2 proposal had Sam on `
 | Storage layer (mechanism D): `src/store` | Jim (with Claude Code); Sam reviews | M3 | originally proposed for Sam |
 | Hub: `src/hub` (receive + store only; no state machine yet) | Jim (with Claude Code); Sam reviews | M3 | analysis engine still proposed for Sam |
 | CLI `plantctl` | Jim (with Claude Code) | M3 | read-only |
-| Supervisor (mechanism E): `src/supervisor` | Jim (with Claude Code) | M5: start/stop, logging, restarts | restarts with backoff (1 s → 60 s, reset after stable uptime); no heartbeats yet. SIMULATED only; the hub still runs its own simulated pump until it switches to pumpd |
+| Supervisor (mechanism E): `src/supervisor` | Jim (with Claude Code) | M5: start/stop, logging, restarts, start order | restarts with backoff (1 s → 60 s, reset after stable uptime); first start in order pumpd → hub → sampler, each waiting for the socket before it (bounded wait logged, never skipped); no heartbeats yet. SIMULATED only; the hub still runs its own simulated pump until it switches to pumpd |
 | Evaluation scripts | — | not started | shared |
 
 The non-owner reviews every diff.
