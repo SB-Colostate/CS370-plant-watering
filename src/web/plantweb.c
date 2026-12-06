@@ -4,9 +4,12 @@
  * READ-ONLY: it only reads the data dir. It never writes anything there and never talks to the
  * hub or pumpd; lockouts are still cleared with `plantctl ack` only.
  *
- * usage: plantweb [-d DIR] [-p PORT]
+ * usage: plantweb [-d DIR] [-p PORT] [--heartbeat-fd N]
+ * --heartbeat-fd N: one status line a second to fd N for the supervisor, the first one as soon as
+ * it is listening (common/heartbeat.h).
  * Exit: 0 after SIGTERM/SIGINT, EXIT_USAGE for bad arguments, EXIT_SYSERR if it can't listen. */
 #include <errno.h>
+#include <fcntl.h>
 #include <getopt.h>
 #include <limits.h>
 #include <netinet/in.h>
@@ -23,6 +26,7 @@
 
 #include "common/config.h"
 #include "common/exitcodes.h"
+#include "common/heartbeat.h"
 #include "common/paths.h"
 
 /* One connection. A client sends one request, gets one reply and is closed (Connection: close).
@@ -179,9 +183,34 @@ static void client_read(struct client *c)
     }
 }
 
+/* One heartbeat line (at most one a second; hb_beat decides). */
+static void beat(struct hb *hb)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    hb_beat(hb, (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec,
+            "plantweb pid=%ld clients=%u accepted=%lu requests=%lu pages=%lu not_found=%lu dropped=%lu",
+            (long)getpid(), nclients, st.accepted, st.requests, st.pages, st.not_found, st.dropped);
+}
+
+/* ms until the next heartbeat is due (rounded up), or -1 if heartbeats are off. */
+static int hb_due_ms(const struct hb *hb)
+{
+    if (!hb_on(hb))
+        return -1;
+    if (!hb->beaten)
+        return 0;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t now = (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
+    uint64_t due = hb->last_ns + (uint64_t)CFG_HEARTBEAT_PERIOD_MS * 1000000u;
+    return now >= due ? 0 : (int)((due - now + 999999u) / 1000000u);
+}
+
 static void usage(void)
 {
-    fprintf(stderr, "usage: plantweb [-d DIR] [-p PORT]   (default port %d)\n", CFG_WEB_PORT);
+    fprintf(stderr, "usage: plantweb [-d DIR] [-p PORT] [--heartbeat-fd N]   (default port %d)\n",
+            CFG_WEB_PORT);
 }
 
 /* SIGTERM and SIGINT arrive on a signalfd, so poll() sees them with no race. */
@@ -218,8 +247,10 @@ static int listen_on(int port)
 int main(int argc, char **argv)
 {
     char dir[PATH_MAX] = "";
-    int opt, port = CFG_WEB_PORT;
-    static const struct option longopts[] = {{NULL, 0, NULL, 0}};
+    int opt, port = CFG_WEB_PORT, hb_fd = -1;
+    /* --heartbeat-fd N: the same flag as the other daemons'. */
+    static const struct option longopts[] = {{"heartbeat-fd", required_argument, NULL, 'H'},
+                                             {NULL, 0, NULL, 0}};
     while ((opt = getopt_long(argc, argv, "d:p:", longopts, NULL)) != -1) {
         switch (opt) {
         case 'd':
@@ -239,6 +270,17 @@ int main(int argc, char **argv)
             port = (int)v;
             break;
         }
+        case 'H': {
+            char *end;
+            errno = 0;
+            long v = strtol(optarg, &end, 10);
+            if (errno || end == optarg || *end || v < 3 || v > INT_MAX || fcntl((int)v, F_GETFD) < 0) {
+                fprintf(stderr, "plantweb: --heartbeat-fd must be an open fd >= 3\n");
+                return EXIT_USAGE;
+            }
+            hb_fd = (int)v;
+            break;
+        }
         default: usage(); return EXIT_USAGE;
         }
     }
@@ -254,6 +296,11 @@ int main(int argc, char **argv)
     /* A write to a client that has gone away must fail with EPIPE, not kill us. */
     struct sigaction ign = {.sa_handler = SIG_IGN};
     sigaction(SIGPIPE, &ign, NULL);
+    struct hb hb;
+    if (hb_init(&hb, hb_fd) < 0) {
+        fprintf(stderr, "plantweb: --heartbeat-fd %d: not usable\n", hb_fd);
+        return EXIT_USAGE;
+    }
     int sig = signal_fd();
     if (sig < 0) {
         perror("plantweb: signalfd");
@@ -273,9 +320,13 @@ int main(int argc, char **argv)
     bool stop = false;
     int rc = EXIT_OK;
     while (!stop) {
+        /* Beat on every pass (the first one now that it is listening), and wake up for the next
+         * beat, the earliest client deadline, and at least once a second. */
+        beat(&hb);
         int64_t now = now_ms();
-        /* Wake up for the earliest client deadline, and at least once a second. */
-        int timeout = 1000;
+        int timeout = 1000, hb_due = hb_due_ms(&hb);
+        if (hb_due >= 0 && hb_due < timeout)
+            timeout = hb_due;
         struct pollfd pfd[2 + CFG_WEB_MAX_CLIENTS];
         struct client *who[2 + CFG_WEB_MAX_CLIENTS];
         nfds_t n = 0;
