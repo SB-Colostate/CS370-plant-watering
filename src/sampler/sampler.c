@@ -59,7 +59,7 @@ struct sampler {
     int print_only;
     uint32_t seq;
     uint32_t pid;
-    unsigned long sent, send_drops, bad_frames;
+    unsigned long frames_ok, sent, send_drops, bad_frames;
 };
 
 static void emit(struct sampler *sp, uint8_t sensor, uint8_t flags, int32_t value, uint64_t t)
@@ -97,6 +97,15 @@ static void handle_line(struct sampler *sp, const char *line, size_t len, uint64
     }
     emit(sp, SENSOR_SOIL, 0, r.soil, t);
     emit(sp, SENSOR_LEVEL, r.no_echo ? MSG_F_NO_ECHO : 0, r.no_echo ? 0 : r.dist_mm, t);
+}
+
+/* One status line (docs/pumpd.md "Heartbeat"). since_valid_ms counts from the last valid frame,
+ * or from opening the port while there hasn't been one (frames_ok=0). */
+static void beat(struct hb *hb, uint64_t now, const struct sampler *sp, uint64_t last_valid)
+{
+    hb_beat(hb, now, "sampler pid=%u frames_ok=%lu bad_frames=%lu sent=%lu send_drops=%lu since_valid_ms=%llu",
+            sp->pid, sp->frames_ok, sp->bad_frames, sp->sent, sp->send_drops,
+            (unsigned long long)((now - last_valid) / 1000000u));
 }
 
 static void usage(void)
@@ -221,6 +230,7 @@ int main(int argc, char **argv)
                     unsigned long bad_before = sp.bad_frames;
                     handle_line(&sp, line, len, t);
                     if (sp.bad_frames == bad_before) {
+                        sp.frames_ok++;
                         last_valid = t;
                         timeout_ns = (uint64_t)CFG_FRAME_TIMEOUT_MS * 1000000u;
                     }
@@ -228,6 +238,7 @@ int main(int argc, char **argv)
                 len = 0;
             }
         }
+        beat(&hb, mono_ns(), &sp, last_valid);
         if (mono_ns() - last_valid > timeout_ns) {
             fprintf(stderr, "sampler: no valid frame for %llu ms\n",
                     (unsigned long long)(timeout_ns / 1000000u));
