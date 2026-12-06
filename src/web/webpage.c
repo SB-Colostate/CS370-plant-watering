@@ -192,7 +192,9 @@ static void sensor_card(struct out *o, const char *title, const struct record *r
                         uint64_t now_ns)
 {
     char age[32];
-    put(o, "<section class=\"card\"><h2>%s</h2>", title);
+    bool ok = fresh(r, have, now_ns);
+    put(o, "<section class=\"card%s\"><h2>%s%s</h2>", ok ? "" : " stale", title,
+        ok ? "" : " <span class=\"tag\">stale</span>");
     if (!have) {
         put(o, "<div class=\"big\">&ndash;</div><p class=\"small\">no samples</p></section>\n");
         return;
@@ -245,7 +247,7 @@ static void procs_card(struct out *o, const struct webstate *ws, uint64_t now_ns
             CFG_STATUS_LOG_FILE);
         return;
     }
-    put(o, "<table><tr><th>Process</th><th>State</th><th>Up</th><th>Restarts</th><th>As of</th></tr>");
+    put(o, "<table><tr><th>Process</th><th>State</th><th>Up</th><th>Restarts</th><th class=\"asof\">As of</th></tr>");
     for (int i = 0; i < WEB_NPROCS; i++) {
         const struct web_proc *p = &procs[i];
         if (!p->seen) {
@@ -261,16 +263,18 @@ static void procs_card(struct out *o, const struct webstate *ws, uint64_t now_ns
             else if (s < 3600)
                 snprintf(up, sizeof up, "%lld min", s / 60);
             else
-                snprintf(up, sizeof up, "%lld h %lld min", s / 3600, s % 3600 / 60);
+                snprintf(up, sizeof up, "%lld h %lld m", s / 3600, s % 3600 / 60);
         }
         fmt_age(ago, asof, sizeof asof);
-        put(o, "<tr><td>%s</td><td>", p->name);
+        /* Status lines come only every CFG_STATUS_PERIOD_MS: a row is stale after two of them. */
+        bool old = ago < 0 || ago > 2LL * CFG_STATUS_PERIOD_MS;
+        put(o, "<tr%s><td>%s</td><td>", old ? " class=\"stale\"" : "", p->name);
         if (p->running)
             put(o, "<span class=\"dot on\"></span>running");
         else
             put(o, "<span class=\"dot off\"></span>%s%s%s", p->how[0] ? "exited " : "stopped", p->how,
                 p->restarting ? ", restarting" : "");
-        put(o, "</td><td>%s</td><td>%u</td><td>%s</td></tr>", up, p->restarts, asof);
+        put(o, "</td><td>%s</td><td>%u</td><td class=\"asof\">%s</td></tr>", up, p->restarts, asof);
     }
     put(o, "</table></section>\n");
 }
@@ -280,33 +284,42 @@ static const char style[] =
     "body{margin:0;padding:16px;background:#0f1216;color:#e6edf3;"
     "font:16px/1.45 system-ui,-apple-system,\"Segoe UI\",Roboto,sans-serif}"
     "main{max-width:1100px;margin:0 auto}"
-    ".banner{border-radius:16px;padding:18px 22px;margin-bottom:12px}"
-    ".banner h1{margin:0;font-size:2.2rem;letter-spacing:.03em}"
+    /* One column on a phone, two or three on a wide screen; banner and processes span them all. */
+    ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:12px}"
+    ".banner,.wide{grid-column:1/-1}"
+    ".banner{border-radius:16px;padding:18px 22px}"
+    ".banner h1{margin:0;font-size:clamp(1.8rem,7vw,2.4rem);letter-spacing:.03em}"
     ".banner p,.banner ul{margin:.35rem 0 0}.banner ul{padding-left:1.2rem}"
     ".banner small{opacity:.7}"
     ".ok{background:#1a7f37}.water{background:#1f6feb}"
     ".blocked{background:#d4a72c;color:#1f1700}.locked{background:#cf222e}"
-    ".card{background:#1b2027;border:1px solid #2d333b;border-radius:16px;padding:16px 20px;"
-    "margin-bottom:12px}"
+    ".card{background:#1b2027;border:1px solid #2d333b;border-radius:16px;padding:16px 20px}"
     ".card h2{margin:0 0 .4rem;font-size:.8rem;text-transform:uppercase;letter-spacing:.09em;"
     "color:#9ba7b4}"
-    ".big{font-size:2.6rem;font-weight:650;line-height:1.15}"
+    ".big{font-size:clamp(2.1rem,9vw,2.8rem);font-weight:650;line-height:1.15}"
     ".unit{font-size:1rem;font-weight:400;color:#9ba7b4}"
     ".small{margin:.3rem 0 0;color:#9ba7b4;font-size:.9rem}"
     "table{width:100%;border-collapse:collapse;font-size:.95rem}"
     "th{text-align:left;font-weight:500;color:#9ba7b4;padding:4px 8px 4px 0}"
-    "td{padding:6px 8px 6px 0;border-top:1px solid #2d333b}"
+    "td{padding:6px 8px 6px 0;border-top:1px solid #2d333b}th,td{white-space:nowrap}"
+    /* On a phone the age column goes (a stale row is grey anyway), so the table fits. */
+    "@media(max-width:480px){.asof{display:none}}"
     ".dot{display:inline-block;width:.6em;height:.6em;border-radius:50%;margin-right:.4em}"
     ".on{background:#3fb950}.off{background:#f85149}"
-    "footer{color:#7d8590;font-size:.85rem;padding:4px 4px 12px}";
+    /* Stale data: grey, so an old number is never read as current. */
+    ".stale,.stale .big,.stale .unit{color:#6e7681}.card.stale{border-style:dashed}"
+    ".tag{font-size:.7rem;border:1px solid #6e7681;border-radius:999px;padding:0 .5em;margin-left:.4em;"
+    "text-transform:none;letter-spacing:0}"
+    "footer{color:#7d8590;font-size:.85rem;padding:14px 4px}";
 
 size_t web_render(char *buf, size_t n, const struct webstate *ws)
 {
     struct out o = {.p = buf, .n = n};
     uint64_t now_ns = web_mono_ns();
     put(&o, "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">"
+            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
             "<meta http-equiv=\"refresh\" content=\"%d\"><title>Plant</title><style>%s</style>"
-            "</head>\n<body><main>\n", CFG_WEB_REFRESH_S, style);
+            "</head>\n<body><main><div class=\"grid\">\n", CFG_WEB_REFRESH_S, style);
     banner(&o, ws, now_ns);
     sensor_card(&o, "Soil", &ws->soil, ws->have_soil, now_ns);
     sensor_card(&o, "Tank", &ws->level, ws->have_level, now_ns);
@@ -318,7 +331,7 @@ size_t web_render(char *buf, size_t n, const struct webstate *ws)
     struct tm tm;
     if (!localtime_r(&t, &tm) || strftime(updated, sizeof updated, "%Y-%m-%d %H:%M:%S", &tm) == 0)
         snprintf(updated, sizeof updated, "?");
-    put(&o, "<footer>Pump <b>SIMULATED</b> &middot; updated %s &middot; refreshes every %d s "
+    put(&o, "</div>\n<footer>Pump <b>SIMULATED</b> &middot; updated %s &middot; refreshes every %d s "
             "&middot; read-only</footer>\n</main></body></html>\n", updated, CFG_WEB_REFRESH_S);
     return o.full ? 0 : o.len;
 }
