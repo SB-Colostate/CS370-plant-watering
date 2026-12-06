@@ -48,6 +48,7 @@
 #include "common/config.h"
 #include "common/exitcodes.h"
 #include "common/paths.h"
+#include "supervisor/backoff.h"
 
 static char dir[PATH_MAX];
 
@@ -70,6 +71,10 @@ struct child {
     int err_fd;             /* read end of the child's stderr pipe; -1: closed */
     char buf[SUP_LINE_MAX]; /* start of a line not finished yet */
     size_t len;
+    int64_t started_ms;    /* CLOCK_MONOTONIC when it was last started */
+    int64_t restart_at_ms; /* CLOCK_MONOTONIC; 0: no restart pending */
+    unsigned restarts;     /* restarts so far */
+    struct backoff bo;     /* its restart delays */
 };
 
 static struct child kids[] = {
@@ -78,6 +83,13 @@ static struct child kids[] = {
     {.name = "sampler", .args = {"-d", "DIR"}, .err_fd = -1},
 };
 #define NKIDS (sizeof kids / sizeof kids[0])
+
+static int64_t now_ms(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
 
 /* One line on our stderr: "<time> [name] text". A single write, so lines don't mix. */
 static void emit(const char *name, const char *text, size_t len)
@@ -142,6 +154,7 @@ static int setup_children(void)
         for (size_t j = 0; c->args[j]; j++)
             c->argv[a++] = strcmp(c->args[j], "DIR") == 0 ? dir : (char *)c->args[j];
         c->argv[a] = NULL;
+        backoff_init(&c->bo, backoff_min_ms, backoff_max_ms, stable_uptime_ms);
     }
     return 0;
 }
@@ -183,6 +196,7 @@ static int spawn(struct child *c)
     c->pid = pid;
     c->err_fd = p[0];
     c->len = 0;
+    c->started_ms = now_ms();
     sup_log("started %s pid %ld", c->name, (long)pid);
     return 0;
 }
@@ -276,7 +290,10 @@ static size_t reap(void)
                 continue;
             close_pipe(c);
             log_exit(c, status);
-            c->pid = 0; /* no restart yet: the next PR */
+            int64_t now = now_ms();
+            uint32_t delay = backoff_next(&c->bo, (uint64_t)(now - c->started_ms));
+            c->restart_at_ms = now + delay; /* never slept on: see poll_timeout() */
+            c->pid = 0;
         }
     }
     size_t running = 0;
@@ -285,18 +302,25 @@ static size_t reap(void)
     return running;
 }
 
+/* How long poll() may wait: until the earliest pending restart, or the stop deadline while
+ * stopping. -1 if there is nothing to wait for. A pending restart never blocks the loop: other
+ * children keep having their stderr read and being reaped while it waits. */
+static int poll_timeout(int64_t now, bool stopping_now, int64_t stop_deadline)
+{
+    int64_t due = stopping_now ? stop_deadline : INT64_MAX;
+    for (size_t i = 0; i < NKIDS; i++)
+        if (kids[i].restart_at_ms && kids[i].restart_at_ms < due)
+            due = kids[i].restart_at_ms;
+    if (due == INT64_MAX)
+        return -1;
+    return due <= now ? 0 : (int)(due - now);
+}
+
 static void signal_all(int sig)
 {
     for (size_t i = 0; i < NKIDS; i++)
         if (kids[i].pid > 0)
             kill(kids[i].pid, sig);
-}
-
-static int64_t now_ms(void)
-{
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
 static bool stopping;
@@ -406,15 +430,11 @@ int main(int argc, char **argv)
 
     /* Copy the children's stderr and reap them as they exit, until none is left. */
     while (reap() > 0) {
-        int timeout = -1;
-        if (stopping) {
-            int64_t left = stop_deadline_ms - now_ms();
-            if (left <= 0) {
-                kill_rest();
-                break;
-            }
-            timeout = (int)left;
+        if (stopping && stop_deadline_ms - now_ms() <= 0) {
+            kill_rest();
+            break;
         }
+        int timeout = poll_timeout(now_ms(), stopping, stop_deadline_ms);
         struct pollfd pfd[NKIDS + 1];
         struct child *who[NKIDS + 1];
         nfds_t n = 0;
@@ -442,6 +462,10 @@ int main(int argc, char **argv)
         for (nfds_t i = 1; i < n; i++)
             if (pfd[i].revents)
                 read_child(who[i]);
+        int64_t now = now_ms();
+        for (size_t i = 0; i < NKIDS; i++)
+            if (kids[i].restart_at_ms && now >= kids[i].restart_at_ms)
+                kids[i].restart_at_ms = 0; /* due; the restart itself is not wired in yet */
         if (pfd[0].revents) { /* SIGCHLD needs nothing here: reap() at the top of the loop */
             struct signalfd_siginfo si;
             while (read(sfd, &si, sizeof si) == (ssize_t)sizeof si)
