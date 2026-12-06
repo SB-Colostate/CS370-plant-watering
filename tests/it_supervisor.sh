@@ -45,6 +45,12 @@
 # 15. SIGTERM while the hub's first start still waits for pumpd.sock (same stand-in, before the
 #     timeout): the hub and sampler are logged as never started, nothing is started after the
 #     SIGTERM, the supervisor exits 0 within 2 s and no child is left.
+# Heartbeat watchdog, with -t (TEST ONLY: 2000 ms without a heartbeat, 4000 ms before the first):
+# 16. SIGSTOP the hub: logged "hub HUNG (no heartbeat for N ms) -> SIGKILL; last heartbeat N ms
+#     ago: hub pid=<its pid> ..." with N from 2000 to 2500, killed by SIGKILL and restarted within
+#     2000 + 1000 ms of the SIGSTOP; the new hub isn't killed. No heartbeat line reaches the
+#     stderr log, and the supervisor never holds more than 2 pipes per child while the sampler
+#     keeps being restarted (a write end left open would add one per start).
 # Every wait is bounded, so a broken supervisor fails the test instead of hanging it.
 set -eu
 BIN=${BIN:?BIN not set}
@@ -349,4 +355,44 @@ awk 'index($0, "[supervisor] SIGTERM: ") { on = 1; next } on && /\[supervisor\] 
     fail "wait-SIGTERM run: a child was started after SIGTERM"
 alive "$pp" && fail "wait-SIGTERM run: pumpd (pid $pp) still running"
 echo "15. SIGTERM during the start wait: hub and sampler never started, nothing started after it, exit 0: PASS"
+
+hb_timeout=2000 # CFG_TEST_HEARTBEAT_TIMEOUT_MS (-t)
+d9="$root/d9"; mkdir -p "$d9"
+log="$root/supervisor9.err"
+$RUNNER "$BIN/supervisor" -t -d "$d9" --sim 2>"$log" &
+sup=$!; sups="$sups $sup"
+# pipes the supervisor holds (below fd 1000: valgrind keeps its own pipes up there)
+sup_pipes() { n=0; for f in /proc/"$sup"/fd/*; do i=${f##*/}; [ "$i" -lt 1000 ] || continue; case $(readlink "$f" 2>/dev/null) in pipe:*) n=$((n + 1)) ;; esac; done; echo $n; }
+max_pipes=0
+note_pipes() { p=$(sup_pipes); [ "$p" -gt "$max_pipes" ] && max_pipes=$p; return 0; }
+wait_until 10 'grep -q "\[hub\] hub: log " "$log"' || fail "watchdog run: hub did not start"
+hs=$(child_pid hub); kids="$kids $hs"
+sleep 1.5 # the hub's first heartbeats
+note_pipes
+t_stop=$(date +%s%3N)
+kill -STOP "$hs"
+wait_until 6 'note_pipes; grep -q "\[supervisor\] hub HUNG" "$log"' || fail "SIGSTOPped hub not logged as HUNG"
+hung=$(grep "\[supervisor\] hub HUNG" "$log" | head -n 1)
+case $hung in
+*"-> SIGKILL; last heartbeat "*" ms ago: hub pid=$hs received="*) ;;
+*) fail "HUNG line without the hub's last heartbeat: $hung" ;;
+esac
+silent=$(printf '%s\n' "$hung" | sed -n 's/.* HUNG (no heartbeat for \([0-9]*\) ms).*/\1/p')
+[ "$silent" -ge "$hb_timeout" ] && [ "$silent" -lt $((hb_timeout + 500)) ] ||
+    fail "hub killed after $silent ms without a heartbeat (expected $hb_timeout to $((hb_timeout + 500)))"
+wait_until 5 'note_pipes; [ "$(child_pid hub)" != "$hs" ]' || fail "hub not restarted after being killed as HUNG"
+grep -q "\[supervisor\] hub (pid $hs) killed by signal 9 (SIGKILL); restart #1 in " "$log" || fail "HUNG hub's SIGKILL not logged as an exit with a restart"
+back=$(( $(line_ms "$(grep "\[supervisor\] started hub pid $(child_pid hub)" "$log")") - t_stop ))
+[ "$back" -le $((hb_timeout + 1000)) ] || fail "hub back $back ms after SIGSTOP (limit $((hb_timeout + 1000)))"
+h2=$(child_pid hub); kids="$kids $h2"
+for i in 1 2 3 4 5 6; do note_pipes; sleep 0.5; done
+alive "$h2" || fail "restarted hub (pid $h2) not running"
+[ "$(grep -c "\[supervisor\] hub HUNG" "$log")" -eq 1 ] || fail "the restarted hub was killed as HUNG too"
+grep -Eq "\[(pumpd|hub|sampler)\] (pumpd|hub|sampler) pid=[0-9]+ " "$log" && fail "a heartbeat line leaked into the stderr log"
+[ "$max_pipes" -le 6 ] || fail "supervisor held $max_pipes pipes (at most 2 per child expected): a pipe end leaks"
+kill -TERM "$sup"
+wait_until 5 '! alive "$sup"' || fail "watchdog run: supervisor still running 5 s after SIGTERM"
+rc=0; wait "$sup" || rc=$?
+[ "$rc" -eq 0 ] || fail "watchdog run: supervisor exited $rc"
+echo "16. SIGSTOPped hub: HUNG after ${silent} ms without a heartbeat, back ${back} ms after the SIGSTOP; no heartbeat in the log; at most $max_pipes pipes held: PASS"
 echo "it_supervisor: PASS"
