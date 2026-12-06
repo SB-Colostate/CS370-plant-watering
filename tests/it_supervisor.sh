@@ -3,7 +3,8 @@
 #  1. pumpd and hub start under the supervisor and stay up
 #  2. every line on the supervisor's stderr is "<YYYY-MM-DDTHH:MM:SS.mmm> [name] ...", and the
 #     children's own lines come through
-#  3. no supervisor fd leaks into the children (nothing but their own files above fd 2)
+#  3. no supervisor fd leaks into the children: above fd 2 only their own files, and fd 3, the
+#     heartbeat pipe passed on purpose
 #  4. a child that exits is logged: with no Uno attached the sampler exits 3; its own error line
 #     comes first, then "[supervisor] sampler (pid N) exited 3 (EXIT_DEVICE)". If a Uno is
 #     attached the sampler keeps running and this is reported as SKIP, not PASS.
@@ -88,10 +89,14 @@ for p in "$pp" "$hp"; do
         n=${f##*/}
         [ "$n" -gt 2 ] || continue
         t=$(readlink "$f" 2>/dev/null || true)
+        if [ "$n" -eq 3 ]; then # the heartbeat pipe the supervisor passes on purpose
+            case $t in pipe:*) continue ;; *) fail "pid $p fd 3 -> $t, expected the heartbeat pipe" ;; esac
+        fi
         case $t in pipe:* | *signalfd*) fail "pid $p holds fd $n -> $t (leaked from the supervisor)" ;; esac
     done
+    [ -e /proc/"$p"/fd/3 ] || fail "pid $p has no fd 3 (heartbeat pipe not passed)"
 done
-echo "3. no supervisor fds leaked into pumpd or hub: PASS"
+echo "3. no supervisor fds leaked into pumpd or hub; fd 3 is their heartbeat pipe: PASS"
 
 if wait_until 5 'grep -q "\[supervisor\] sampler (pid $sp) exited" "$log"'; then
     grep -q "\[supervisor\] sampler (pid $sp) exited 3 (EXIT_DEVICE)" "$log" ||

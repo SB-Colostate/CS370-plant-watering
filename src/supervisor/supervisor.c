@@ -67,8 +67,11 @@ static uint32_t start_wait_ms = CFG_START_WAIT_MS;
 static bool stopping;
 static int64_t stop_deadline_ms;
 
-#define ARGS_MAX 4       /* arguments after argv[0], at most */
+#define ARGS_MAX 6       /* arguments after argv[0], at most */
 #define SUP_LINE_MAX 512 /* a longer line from a child is printed in pieces */
+/* Every child gets the write end of its own heartbeat pipe as this fd, and --heartbeat-fd 3. */
+#define HB_CHILD_FD 3
+#define HB_CHILD_FD_STR "3"
 
 /* The children, started in this order: pumpd first, so the relay is OFF before the hub runs
  * (docs/pumpd.md, "Start order"). "DIR" in args stands for the data dir.
@@ -85,6 +88,7 @@ struct child {
     char *argv[ARGS_MAX + 2];
     pid_t pid;              /* 0: not running */
     int err_fd;             /* read end of the child's stderr pipe; -1: closed */
+    int hb_fd;              /* read end of its heartbeat pipe (--heartbeat-fd); -1: closed */
     char buf[SUP_LINE_MAX]; /* start of a line not finished yet */
     size_t len;
     int64_t started_ms;    /* CLOCK_MONOTONIC when it was last started */
@@ -94,11 +98,12 @@ struct child {
 };
 
 static struct child kids[] = {
-    {.name = "pumpd", .args = {"--sim", "-d", "DIR"}, .err_fd = -1},
-    {.name = "hub", .args = {"-d", "DIR"}, .waits_for = PUMPD_SOCK_FILE,
-     .need_listen = true /* seqpacket */, .err_fd = -1},
-    {.name = "sampler", .args = {"-d", "DIR"}, .waits_for = CFG_SOCK_FILE,
-     .need_listen = false /* datagram: bound is ready */, .err_fd = -1},
+    {.name = "pumpd", .args = {"--sim", "-d", "DIR", "--heartbeat-fd", HB_CHILD_FD_STR},
+     .err_fd = -1, .hb_fd = -1},
+    {.name = "hub", .args = {"-d", "DIR", "--heartbeat-fd", HB_CHILD_FD_STR}, .waits_for = PUMPD_SOCK_FILE,
+     .need_listen = true /* seqpacket */, .err_fd = -1, .hb_fd = -1},
+    {.name = "sampler", .args = {"-d", "DIR", "--heartbeat-fd", HB_CHILD_FD_STR}, .waits_for = CFG_SOCK_FILE,
+     .need_listen = false /* datagram: bound is ready */, .err_fd = -1, .hb_fd = -1},
 };
 #define NKIDS (sizeof kids / sizeof kids[0])
 
@@ -190,13 +195,20 @@ static int setup_children(void)
 
 static sigset_t orig_mask; /* the mask we started with; children get it back before exec */
 
-/* fork + execv one child, its stderr going to a new pipe. Every fd the supervisor holds is
- * O_CLOEXEC, so the child starts with only 0, 1 and 2. Returns 0, or -1 (logged). */
+/* fork + execv one child, its stderr going to a new pipe and the write end of a second pipe
+ * passed as fd HB_CHILD_FD for its heartbeat. Every other fd the supervisor holds is O_CLOEXEC,
+ * so the child starts with only 0, 1, 2 and 3. Returns 0, or -1 (logged). */
 static int spawn(struct child *c)
 {
-    int p[2];
+    int p[2], h[2];
     if (pipe2(p, O_CLOEXEC) < 0) {
         sup_log("pipe for %s: %s", c->name, strerror(errno));
+        return -1;
+    }
+    if (pipe2(h, O_CLOEXEC) < 0) {
+        sup_log("heartbeat pipe for %s: %s", c->name, strerror(errno));
+        close(p[0]);
+        close(p[1]);
         return -1;
     }
     pid_t pid = fork();
@@ -204,23 +216,35 @@ static int spawn(struct child *c)
         sup_log("fork for %s: %s", c->name, strerror(errno));
         close(p[0]);
         close(p[1]);
+        close(h[0]);
+        close(h[1]);
         return -1;
     }
     if (pid == 0) {
         sigprocmask(SIG_SETMASK, &orig_mask, NULL);
         if (dup2(p[1], STDERR_FILENO) < 0) /* dup2 clears O_CLOEXEC on fd 2 */
             _exit(EXIT_EXEC_FAILED);
+        /* The heartbeat write end becomes fd 3, the only other fd that survives execv. If the
+         * pipe already is fd 3, dup2(3, 3) would leave O_CLOEXEC set: clear it instead. Anything
+         * else at fd 3 is one of our O_CLOEXEC fds (p[1] is already copied to 2). */
+        if (h[1] == HB_CHILD_FD ? fcntl(h[1], F_SETFD, 0) < 0 : dup2(h[1], HB_CHILD_FD) < 0)
+            _exit(EXIT_EXEC_FAILED);
         execv(c->path, c->argv);
         dprintf(STDERR_FILENO, "exec %s: %s\n", c->path, strerror(errno));
         _exit(EXIT_EXEC_FAILED);
     }
     close(p[1]);
+    close(h[1]); /* only the child holds the write end, so its death closes the pipe */
     /* Only our end is non-blocking: the child's stderr stays a normal blocking pipe. */
     int fl = fcntl(p[0], F_GETFL);
     if (fl < 0 || fcntl(p[0], F_SETFL, fl | O_NONBLOCK) < 0)
         sup_log("O_NONBLOCK on %s's stderr: %s", c->name, strerror(errno));
+    fl = fcntl(h[0], F_GETFL);
+    if (fl < 0 || fcntl(h[0], F_SETFL, fl | O_NONBLOCK) < 0)
+        sup_log("O_NONBLOCK on %s's heartbeat pipe: %s", c->name, strerror(errno));
     c->pid = pid;
     c->err_fd = p[0];
+    c->hb_fd = h[0];
     c->len = 0;
     c->started_ms = now_ms();
     sup_log("started %s pid %ld", c->name, (long)pid);
@@ -289,9 +313,13 @@ static void log_exit(const struct child *c, int status, const char *then)
     }
 }
 
-/* Read what is left in a child's pipe and close it. */
+/* Read what is left in a child's pipe and close it, and its heartbeat pipe. */
 static void close_pipe(struct child *c)
 {
+    if (c->hb_fd >= 0) {
+        close(c->hb_fd);
+        c->hb_fd = -1;
+    }
     if (c->err_fd < 0)
         return;
     read_child(c);
