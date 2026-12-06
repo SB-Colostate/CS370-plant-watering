@@ -47,7 +47,7 @@ We implement **D** and **E** from the Section 3.2 menu. A stretch goal is **C**.
 - **Measured by:** batching vs. fsync cost; recovery after power pulls mid-write (§6).
 
 ### E — Multi-process architecture with a supervisor
-- **Component:** `src/supervisor/` (not yet implemented at M3), `src/sampler/` (one process for both Uno sensors at M3), `src/hub/`. The sampler sends data to the hub over a Unix domain datagram socket (`struct plant_msg` in `src/common/msg.h`).
+- **Component:** `src/supervisor/` (skeleton since M5: start/stop/logging only, no restarts or heartbeats yet), `src/sampler/` (one process for both Uno sensors at M3), `src/hub/`. The sampler sends data to the hub over a Unix domain datagram socket (`struct plant_msg` in `src/common/msg.h`).
 - **Why the user needs it:** the likely failures are hardware: the USB-serial link resets, a probe gets knocked out, a jumper works loose. A hung serial read must not freeze the pump logic. One process per sensor means a dead sensor costs only its own data: the hub marks it STALE and **stops watering** instead of guessing. Restarts back off exponentially (1 s → 60 s) so an unplugged sensor can't cause a restart storm.
 - **Measured by:** `kill -9` and unplug trials: detection latency, recovery time, samples lost (§6).
 
