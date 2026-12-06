@@ -35,7 +35,7 @@ TESTS   = $(BIN)/test_smoke $(BIN)/test_record $(BIN)/test_store $(BIN)/test_par
           $(BIN)/test_engine $(BIN)/test_filters $(BIN)/test_blocks $(BIN)/test_watering \
           $(BIN)/test_pump $(BIN)/test_verify $(BIN)/test_recovery $(BIN)/test_pumpctl \
           $(BIN)/test_pump_engine $(BIN)/test_pumpmsg $(BIN)/test_water_ack \
-          $(BIN)/test_backoff
+          $(BIN)/test_backoff $(BIN)/test_sockready
 HELPERS = $(BIN)/mklog $(BIN)/mkevents $(BIN)/fakeuno $(BIN)/pumpcli $(BIN)/hubmsg $(BIN)/fakehub
 SCRIPTS = tests/it_plantctl.sh tests/it_pipeline.sh tests/it_plantctl_events.sh tests/it_engine.sh \
           tests/it_pumpd.sh tests/it_plantctl_ack.sh tests/it_supervisor.sh
@@ -81,10 +81,12 @@ $(BIN)/test_pumpctl: $(OBJ)/tests/test_pumpctl.o $(PUMP_OBJS)
 $(BIN)/test_pump_engine: $(OBJ)/tests/test_pump_engine.o $(ENGINE_OBJS) $(PUMP_OBJS)
 $(BIN)/pumpd:       $(OBJ)/src/pumpd/pumpd.o $(OBJ)/src/pumpd/pumpmsg.o $(OBJ)/src/actuator/pump.o \
                     $(OBJ)/src/actuator/pump_simfile.o $(COMMON_OBJS)
-$(BIN)/supervisor:  $(OBJ)/src/supervisor/supervisor.o $(OBJ)/src/supervisor/backoff.o $(COMMON_OBJS)
+$(BIN)/supervisor:  $(OBJ)/src/supervisor/supervisor.o $(OBJ)/src/supervisor/backoff.o \
+                    $(OBJ)/src/supervisor/sockready.o $(COMMON_OBJS)
 $(BIN)/pumpcli:     $(OBJ)/tests/pumpcli.o $(PUMPD_OBJS) $(OBJ)/src/actuator/pump.o
 $(BIN)/test_pumpmsg: $(OBJ)/tests/test_pumpmsg.o $(PUMPD_OBJS)
 $(BIN)/test_backoff: $(OBJ)/tests/test_backoff.o $(OBJ)/src/supervisor/backoff.o
+$(BIN)/test_sockready: $(OBJ)/tests/test_sockready.o $(OBJ)/src/supervisor/sockready.o
 $(BIN)/test_water_ack: $(OBJ)/tests/test_water_ack.o $(OBJ)/src/hub/water.o $(OBJ)/src/actuator/pump_simfile.o \
                     $(STORE_OBJS) $(COMMON_OBJS) $(ENGINE_OBJS) $(PUMP_OBJS)
 

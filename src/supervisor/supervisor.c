@@ -42,7 +42,6 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/signalfd.h>
-#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -53,6 +52,7 @@
 #include "common/paths.h"
 #include "pumpd/pumpmsg.h"
 #include "supervisor/backoff.h"
+#include "supervisor/sockready.h"
 
 static char dir[PATH_MAX];
 
@@ -77,6 +77,7 @@ struct child {
     const char *name;               /* binary name, next to the supervisor's own */
     const char *args[ARGS_MAX + 1]; /* NULL-terminated */
     const char *waits_for;          /* socket file in DIR, or NULL: start at once */
+    bool need_listen;               /* waits_for must be listening, not just bound */
     char wait_path[PATH_MAX];       /* DIR/waits_for, built exactly as the binding child does */
     char path[PATH_MAX];
     char *argv[ARGS_MAX + 2];
@@ -92,8 +93,10 @@ struct child {
 
 static struct child kids[] = {
     {.name = "pumpd", .args = {"--sim", "-d", "DIR"}, .err_fd = -1},
-    {.name = "hub", .args = {"-d", "DIR"}, .waits_for = PUMPD_SOCK_FILE, .err_fd = -1},
-    {.name = "sampler", .args = {"-d", "DIR"}, .waits_for = CFG_SOCK_FILE, .err_fd = -1},
+    {.name = "hub", .args = {"-d", "DIR"}, .waits_for = PUMPD_SOCK_FILE,
+     .need_listen = true /* seqpacket */, .err_fd = -1},
+    {.name = "sampler", .args = {"-d", "DIR"}, .waits_for = CFG_SOCK_FILE,
+     .need_listen = false /* datagram: bound is ready */, .err_fd = -1},
 };
 #define NKIDS (sizeof kids / sizeof kids[0])
 
@@ -370,13 +373,6 @@ static void start_due(int64_t now)
 static size_t first_started;
 static int64_t wait_since_ms; /* when the wait for the next child's socket began */
 
-/* Is the socket at path ready for the child that waits for it? */
-static bool socket_ready(const char *path)
-{
-    struct stat st;
-    return stat(path, &st) == 0 && S_ISSOCK(st.st_mode);
-}
-
 /* First start of the next children in table order, each once the socket it waits for is ready.
  * Never blocks: if a socket isn't ready, it returns and the loop checks again within
  * CFG_START_POLL_MS. Returns 0, or -1 if a child could not be started (pipe or fork failed):
@@ -386,7 +382,9 @@ static int start_in_order(void)
     while (first_started < NKIDS) {
         struct child *c = &kids[first_started];
         if (c->waits_for) {
-            if (!socket_ready(c->wait_path))
+            /* /proc/net/unix (sockready.c): a socket file left by an earlier run has no
+             * entry, and nothing connects, so pumpd's one connection slot is never taken. */
+            if (!sock_ready(c->wait_path, c->need_listen))
                 return 0;
             sup_log("%s ready after %lld ms; starting %s", c->waits_for,
                     (long long)(now_ms() - wait_since_ms), c->name);
