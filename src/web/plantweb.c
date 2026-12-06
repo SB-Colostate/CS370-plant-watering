@@ -28,7 +28,7 @@
 #include "common/exitcodes.h"
 #include "common/heartbeat.h"
 #include "common/paths.h"
-#include "store/store.h"
+#include "web/webpage.h"
 #include "web/webstate.h"
 
 /* One connection. A client sends one request, gets one reply and is closed (Connection: close).
@@ -100,50 +100,12 @@ static void accept_all(int lfd, int64_t now)
     }
 }
 
-/* "412 raw, 3.2 s ago" for a sensor record, from CLOCK_MONOTONIC like plantctl status. */
-static void fmt_reading(const struct record *r, bool have, char *out, size_t n)
-{
-    if (!have) {
-        snprintf(out, n, "no samples");
-        return;
-    }
-    char val[32];
-    if (r->sensor_id == SENSOR_LEVEL && (r->flags & REC_F_NO_ECHO))
-        snprintf(val, sizeof val, "no echo");
-    else if (r->sensor_id == SENSOR_LEVEL)
-        snprintf(val, sizeof val, "%d.%d cm", r->value / 10, r->value % 10);
-    else
-        snprintf(val, sizeof val, "%d raw", r->value);
-    uint64_t now = web_mono_ns();
-    if (r->mono_ns > now)
-        snprintf(out, n, "%s, from an earlier boot", val);
-    else
-        snprintf(out, n, "%s, %.1f s ago", val, (double)(now - r->mono_ns) / 1e9);
-}
-
-/* The page itself (no headers). Returns its length, or 0 if it didn't fit in n bytes.
- * Plain text for now. */
+/* The page itself (no headers), from the log as it is now. Returns its length, or 0 if it didn't
+ * fit in n bytes. */
 static size_t render_page(char *out, size_t n)
 {
     webstate_read(&ws, CFG_WEB_READ_CHUNK);
-    int hub = store_locked(ws.dir);
-    struct web_engine en;
-    webstate_engine(&ws, hub, &en);
-    char soil[64], level[64];
-    fmt_reading(&ws.soil, ws.have_soil, soil, sizeof soil);
-    fmt_reading(&ws.level, ws.have_level, level, sizeof level);
-    int len = snprintf(
-        out, n,
-        "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>Plant</title></head>"
-        "<body><pre>\nlog: %s, %u of %u records read%s\nhub: %s\nsoil: %s\ntank: %s\n"
-        "phase: %s\nblocks: 0x%02x%s\nlockout: %s%s\n</pre></body></html>\n",
-        ws.fd >= 0 ? "open" : "none yet", ws.next, ws.total, webstate_caught_up(&ws) ? "" : " (reading)",
-        hub == 1 ? "running" : hub == 0 ? "not running" : "unknown", soil, level,
-        ws.have_phase ? eng_phase_name((enum eng_phase)ws.phase.value) : "not logged since START",
-        ws.have_blocks ? (unsigned)ws.blocks.value : 0u, ws.have_blocks ? "" : " (not logged since START)",
-        en.unknown ? "unknown" : en.locked ? eng_lock_name(en.why) : "none",
-        en.in_progress ? " (watering in progress)" : "");
-    return len > 0 && (size_t)len < n ? (size_t)len : 0;
+    return web_render(out, n, &ws);
 }
 
 /* Builds the reply to a complete request in c->out: the page for GET /, 404 for anything else

@@ -99,7 +99,8 @@ $(BIN)/pumpd:       $(OBJ)/src/pumpd/pumpd.o $(OBJ)/src/pumpd/pumpmsg.o $(OBJ)/s
                     $(OBJ)/src/actuator/pump_simfile.o $(COMMON_OBJS)
 $(BIN)/supervisor:  $(OBJ)/src/supervisor/supervisor.o $(OBJ)/src/supervisor/backoff.o \
                     $(OBJ)/src/supervisor/sockready.o $(OBJ)/src/supervisor/procstat.o $(COMMON_OBJS)
-$(BIN)/plantweb:    $(OBJ)/src/web/plantweb.o $(OBJ)/src/web/webstate.o $(OBJ)/src/common/heartbeat.o \
+$(BIN)/plantweb:    $(OBJ)/src/web/plantweb.o $(OBJ)/src/web/webstate.o $(OBJ)/src/web/webpage.o \
+                    $(OBJ)/src/common/heartbeat.o \
                     $(STORE_OBJS) $(COMMON_OBJS) $(ENGINE_OBJS)
 $(BIN)/pumpcli:     $(OBJ)/tests/pumpcli.o $(PUMPD_OBJS) $(OBJ)/src/actuator/pump.o
 $(BIN)/test_pumpmsg: $(OBJ)/tests/test_pumpmsg.o $(PUMPD_OBJS)

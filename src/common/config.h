@@ -54,6 +54,8 @@
 
 /* plantweb: the read-only status page on the LAN (docs/plantweb.md). */
 #define CFG_WEB_PORT 8370
+#define CFG_WEB_REFRESH_S 5     /* the page reloads itself this often (a meta tag, no scripts) */
+#define CFG_WEB_STALE_MS  10000 /* a sensor reading older than this shows grey and blocks "OK" */
 /* A client must send its request AND read the whole reply within this, or it is dropped, so a
  * slow or idle client can't tie up a slot. The page is small and on the LAN. UNMEASURED. */
 #define CFG_WEB_CLIENT_TIMEOUT_MS 3000
