@@ -14,6 +14,12 @@ dest="$repo/cs370_plant_feeder/transcripts/jim"
 name=$(printf '%s' "$repo" | sed 's/[^A-Za-z0-9]/-/g')
 src="$HOME/.claude/projects/$name"
 
+echo "session folder: $src"
+if [ ! -d "$src" ]; then
+    echo "no session folder for this repo (no Claude Code sessions here yet?): nothing copied"
+    exit 0
+fi
+
 mkdir -p "$dest"
 copied=0
 for f in "$src"/*.jsonl; do
