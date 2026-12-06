@@ -27,11 +27,16 @@
 
 /* One connection. A client sends one request, gets one reply and is closed (Connection: close).
  * Everything is non-blocking in one poll() loop, so no client can stall the others. */
+#define RESP_MAX 32768 /* the whole reply, headers included; the page is far smaller */
+
 struct client {
     int fd;              /* -1: free slot */
     int64_t deadline_ms; /* accepted + CFG_WEB_CLIENT_TIMEOUT_MS: dropped if not done by then */
     char req[CFG_WEB_REQ_MAX];
     size_t req_len;
+    char out[RESP_MAX]; /* the reply */
+    size_t out_len;     /* > 0: the request is complete and the reply is being sent */
+    size_t out_off;     /* bytes of out already sent */
 };
 
 static struct client clients[CFG_WEB_MAX_CLIENTS];
@@ -39,7 +44,7 @@ static unsigned nclients;
 
 /* Counters, for the heartbeat. */
 static struct {
-    unsigned long accepted, requests, dropped;
+    unsigned long accepted, requests, pages, not_found, dropped;
 } st;
 
 static int64_t now_ms(void)
@@ -82,10 +87,66 @@ static void accept_all(int lfd, int64_t now)
             c++; /* there is a free slot: nclients < CFG_WEB_MAX_CLIENTS */
         c->fd = fd;
         c->deadline_ms = now + CFG_WEB_CLIENT_TIMEOUT_MS;
-        c->req_len = 0;
+        c->req_len = c->out_len = c->out_off = 0;
         nclients++;
         st.accepted++;
     }
+}
+
+/* The page itself (no headers). Returns its length, or 0 if it didn't fit in n bytes. */
+static size_t render_page(char *out, size_t n)
+{
+    int len = snprintf(out, n,
+                       "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">"
+                       "<title>Plant</title></head><body><p>plantweb: no status yet</p></body></html>\n");
+    return len > 0 && (size_t)len < n ? (size_t)len : 0;
+}
+
+/* Builds the reply to a complete request in c->out: the page for GET /, 404 for anything else
+ * (any other path or method). A page that doesn't fit is a 500. */
+static void build_reply(struct client *c)
+{
+    static const char *const hdr = "HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
+                                   "Cache-Control: no-store\r\nConnection: close\r\n\r\n";
+    enum { HDR_ROOM = 256 };
+    const char *status = "404 Not Found", *type = "text/plain; charset=utf-8", *body = "not found\n";
+    size_t blen = strlen(body);
+    st.requests++;
+    if (c->req_len >= 6 && memcmp(c->req, "GET / ", 6) == 0) {
+        blen = render_page(c->out + HDR_ROOM, sizeof c->out - HDR_ROOM);
+        if (blen > 0) {
+            status = "200 OK", type = "text/html; charset=utf-8", body = NULL;
+            st.pages++;
+        } else {
+            status = "500 Internal Server Error", body = "page too big\n", blen = strlen(body);
+        }
+    } else {
+        st.not_found++;
+    }
+    int h = snprintf(c->out, HDR_ROOM, hdr, status, type, blen); /* always fits HDR_ROOM */
+    if (body)
+        memcpy(c->out + h, body, blen);
+    else
+        memmove(c->out + h, c->out + HDR_ROOM, blen);
+    c->out_len = (size_t)h + blen;
+    c->out_off = 0;
+}
+
+/* Sends as much of the reply as the socket takes; closes the client once all of it is sent. */
+static void client_write(struct client *c)
+{
+    while (c->out_off < c->out_len) {
+        ssize_t n = send(c->fd, c->out + c->out_off, c->out_len - c->out_off, MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            if (errno != EAGAIN && errno != EWOULDBLOCK)
+                client_close(c, true);
+            return;
+        }
+        c->out_off += (size_t)n;
+    }
+    client_close(c, false);
 }
 
 /* Reads what the client has sent. A request longer than CFG_WEB_REQ_MAX, or a client that
@@ -107,8 +168,8 @@ static void client_read(struct client *c)
         }
         c->req_len += (size_t)n;
         if (request_complete(c)) {
-            st.requests++;
-            client_close(c, false); /* nothing is served yet */
+            build_reply(c);
+            client_write(c);
             return;
         }
         if (c->req_len == sizeof c->req) {
@@ -229,7 +290,7 @@ int main(int argc, char **argv)
             if (left < timeout)
                 timeout = left < 0 ? 0 : (int)left;
             who[n] = c;
-            pfd[n++] = (struct pollfd){.fd = c->fd, .events = POLLIN};
+            pfd[n++] = (struct pollfd){.fd = c->fd, .events = c->out_len ? POLLOUT : POLLIN};
         }
         if (poll(pfd, n, timeout) < 0) {
             if (errno == EINTR)
@@ -242,8 +303,12 @@ int main(int argc, char **argv)
         if (pfd[0].revents & POLLIN)
             stop = true;
         for (nfds_t i = 2; i < n; i++)
-            if (pfd[i].revents)
-                client_read(who[i]);
+            if (pfd[i].revents) {
+                if (who[i]->out_len)
+                    client_write(who[i]);
+                else
+                    client_read(who[i]);
+            }
         for (unsigned i = 0; i < CFG_WEB_MAX_CLIENTS; i++)
             if (clients[i].fd >= 0 && now >= clients[i].deadline_ms)
                 client_close(&clients[i], true);
@@ -253,8 +318,8 @@ int main(int argc, char **argv)
     for (unsigned i = 0; i < CFG_WEB_MAX_CLIENTS; i++)
         if (clients[i].fd >= 0)
             client_close(&clients[i], false);
-    fprintf(stderr, "plantweb: accepted=%lu requests=%lu dropped=%lu\n", st.accepted, st.requests,
-            st.dropped);
+    fprintf(stderr, "plantweb: accepted=%lu requests=%lu pages=%lu not_found=%lu dropped=%lu\n",
+            st.accepted, st.requests, st.pages, st.not_found, st.dropped);
     close(lfd);
     close(sig);
     fprintf(stderr, "plantweb: exit %d\n", rc);
