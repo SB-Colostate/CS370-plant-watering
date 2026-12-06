@@ -1,14 +1,15 @@
 #!/bin/sh
 # supervisor skeleton: start, stop and logging, with pumpd's SIMULATED relay (no hardware).
-#  1. pumpd and hub start under the supervisor and stay up
+#  1. pumpd, hub and plantweb start under the supervisor and stay up; plantweb serves the page on
+#     its --web-port (every run here gets its own port, never the real 8370)
 #  2. every line on the supervisor's stderr is "<YYYY-MM-DDTHH:MM:SS.mmm> [name] ...", and the
 #     children's own lines come through
 #  3. no supervisor fd leaks into the children: above fd 2 only their own files, and fd 3, the
-#     heartbeat pipe passed on purpose
+#     heartbeat pipe passed on purpose (plantweb also has its own signalfd: at most one)
 #  4. a child that exits is logged: with no Uno attached the sampler exits 3; its own error line
 #     comes first, then "[supervisor] sampler (pid N) exited 3 (EXIT_DEVICE)". If a Uno is
 #     attached the sampler keeps running and this is reported as SKIP, not PASS.
-#  5. SIGTERM: pumpd and hub stop on their own (exit 0, not SIGKILL), no child is left, the
+#  5. SIGTERM: pumpd, hub and plantweb stop on their own (exit 0, not SIGKILL), no child is left, the
 #     supervisor exits 0 within CFG_STOP_GRACE_MS (3000) + 2 s, the relay file reads OFF
 #  6. SIGKILL fallback: a second supervisor in a new dir, hub frozen (SIGSTOP) so it can't act on
 #     SIGTERM. The hub is SIGKILLed once CFG_STOP_GRACE_MS has passed (not before), pumpd still
@@ -32,7 +33,8 @@
 #     sampler is executable again, the next attempt runs it.
 # Start order (first start only; readiness from /proc/net/unix):
 # 12. in a DIR with spaces and brackets, the supervisor's own lines come in this order: started
-#     pumpd, "pumpd.sock ready", started hub, "hub.sock ready", started sampler; pumpd's
+#     pumpd, "pumpd.sock ready", started hub, "hub.sock ready", started sampler, started plantweb;
+#     pumpd's
 #     "listening on DIR/pumpd.sock" and the hub's first line are there too. The hub only starts
 #     if the supervisor found the exact path string pumpd bound, so this also checks the lookup.
 #     A child's own lines are NOT ordered against "ready": pumpd writes "listening on" after
@@ -71,6 +73,10 @@
 #     keeps supervising (children up, exit 0 on SIGTERM)
 # 21. a data dir that doesn't exist yet: the supervisor creates it, and plant.log gets the start
 #     line and status rounds (it is opened before pumpd, which would create the dir later)
+# plantweb as a supervised child (-t):
+# 22. it starts, serves the page, whose process rows (from plant.log) show pumpd and hub running;
+#     at least 2 kind=status lines for it with its own heartbeat after hb=; kill -9: kind=exit
+#     (signal:9) and kind=restart lines, a new pid that serves the page again; SIGTERM: exit 0
 # Every wait is bounded, so a broken supervisor fails the test instead of hanging it.
 set -eu
 BIN=${BIN:?BIN not set}
@@ -97,14 +103,18 @@ child_pid() { sed -n "s/.*\[supervisor\] started $1 pid \([0-9]*\)\$/\1/p" "$log
 $RUNNER "$BIN/supervisor" -d "$d" --sim --web-port $((wbase + 1)) 2>"$log" &
 sup=$!; sups="$sups $sup"
 wait_until 10 '[ -S "$d/pumpd.sock" ] && [ -S "$d/hub.sock" ]' || fail "pumpd and hub did not start"
-pp=$(child_pid pumpd); hp=$(child_pid hub); sp=$(child_pid sampler)
-kids="$pp $hp $sp"
-[ -n "$pp" ] && [ -n "$hp" ] && [ -n "$sp" ] || fail "missing 'started NAME pid N' lines"
+wait_until 5 'grep -q "\[supervisor\] started plantweb pid" "$log"' || fail "plantweb did not start"
+pp=$(child_pid pumpd); hp=$(child_pid hub); sp=$(child_pid sampler); wp=$(child_pid plantweb)
+kids="$pp $hp $sp $wp"
+[ -n "$pp" ] && [ -n "$hp" ] && [ -n "$sp" ] && [ -n "$wp" ] || fail "missing 'started NAME pid N' lines"
 sleep 0.5
 alive "$pp" || fail "pumpd (pid $pp) is not running"
 alive "$hp" || fail "hub (pid $hp) is not running"
+alive "$wp" || fail "plantweb (pid $wp) is not running"
 alive "$sup" || fail "supervisor is not running"
-echo "1. pumpd and hub running under the supervisor: PASS"
+code() { curl -s -o /dev/null -w '%{http_code}' -m 10 "http://127.0.0.1:$1/" || true; }
+wait_until 10 '[ "$(code $((wbase + 1)))" = 200 ]' || fail "plantweb on port $((wbase + 1)): HTTP $(code $((wbase + 1)))"
+echo "1. pumpd, hub and plantweb running under the supervisor, page served on --web-port: PASS"
 
 stamp='[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}'
 bad=$(grep -Evc "^$stamp \[(supervisor|pumpd|hub|sampler|plantweb)\] " "$log" || true)
@@ -113,7 +123,8 @@ grep -Eq "^$stamp \[pumpd\] pumpd: pid $pp," "$log" || fail "pumpd's own stderr 
 grep -Eq "^$stamp \[hub\] hub: log " "$log" || fail "hub's own stderr not relayed"
 echo "2. every line has the timestamp and name prefix, children's lines relayed: PASS"
 
-for p in "$pp" "$hp"; do
+for p in "$pp" "$hp" "$wp"; do
+    sfds=0
     for f in /proc/"$p"/fd/*; do
         n=${f##*/}
         [ "$n" -gt 2 ] || continue
@@ -121,11 +132,16 @@ for p in "$pp" "$hp"; do
         if [ "$n" -eq 3 ]; then # the heartbeat pipe the supervisor passes on purpose
             case $t in pipe:*) continue ;; *) fail "pid $p fd 3 -> $t, expected the heartbeat pipe" ;; esac
         fi
-        case $t in pipe:* | *signalfd*) fail "pid $p holds fd $n -> $t (leaked from the supervisor)" ;; esac
+        case $t in
+        *signalfd*) # plantweb has one of its own; any other is the supervisor's, leaked
+            sfds=$((sfds + 1))
+            [ "$p" = "$wp" ] && [ "$sfds" -eq 1 ] || fail "pid $p holds fd $n -> $t (leaked from the supervisor)" ;;
+        pipe:*) fail "pid $p holds fd $n -> $t (leaked from the supervisor)" ;;
+        esac
     done
     [ -e /proc/"$p"/fd/3 ] || fail "pid $p has no fd 3 (heartbeat pipe not passed)"
 done
-echo "3. no supervisor fds leaked into pumpd or hub; fd 3 is their heartbeat pipe: PASS"
+echo "3. no supervisor fds leaked into pumpd, hub or plantweb; fd 3 is their heartbeat pipe: PASS"
 
 if wait_until 5 'grep -q "\[supervisor\] sampler (pid $sp) exited" "$log"'; then
     grep -q "\[supervisor\] sampler (pid $sp) exited 3 (EXIT_DEVICE)" "$log" ||
@@ -148,6 +164,7 @@ rc=0; wait "$sup" || rc=$?
 for p in $kids; do alive "$p" && fail "child pid $p still running after the supervisor exited"; done
 grep -q "\[supervisor\] pumpd (pid $pp) exited 0 (EXIT_OK)" "$log" || fail "pumpd did not exit 0 on SIGTERM"
 grep -q "\[supervisor\] hub (pid $hp) exited 0 (EXIT_OK)" "$log" || fail "hub did not exit 0 on SIGTERM"
+grep -q "\[supervisor\] plantweb (pid $wp) exited 0 (EXIT_OK)" "$log" || fail "plantweb did not exit 0 on SIGTERM"
 grep -Eq "still running: SIGKILL|killed by signal 9" "$log" && fail "a child had to be SIGKILLed"
 [ "$(cat "$d/pump.sim")" = "0" ] || fail "relay file not OFF: $(cat "$d/pump.sim")"
 echo "5. SIGTERM: children stopped cleanly, supervisor exit 0, relay OFF: PASS"
@@ -278,7 +295,7 @@ d5="$root/d 5 [order]"; mkdir -p "$d5"
 log="$root/supervisor5.err"
 $RUNNER "$BIN/supervisor" -t -d "$d5" --sim --web-port $((wbase + 5)) 2>"$log" &
 sup=$!; sups="$sups $sup"
-wait_until 10 'grep -q "\[supervisor\] started sampler pid" "$log"' || fail "order run: sampler never started"
+wait_until 10 'grep -q "\[supervisor\] started plantweb pid" "$log"' || fail "order run: plantweb never started"
 # line number of the first line containing $1 (fixed string); empty if none
 at() { grep -nF -- "$1" "$log" | head -n 1 | cut -d: -f1; }
 l1=$(at "[supervisor] started pumpd pid")
@@ -289,15 +306,16 @@ l4=$(at "[supervisor] started hub pid")
 l5=$(at "[hub] hub: log $d5/")
 l6=$(at "[supervisor] hub.sock ready after ")
 l7=$(at "[supervisor] started sampler pid")
-for v in "$l1" "$l2" "$l2b" "$l3" "$l4" "$l5" "$l6" "$l7"; do
+l8=$(at "[supervisor] started plantweb pid")
+for v in "$l1" "$l2" "$l2b" "$l3" "$l4" "$l5" "$l6" "$l7" "$l8"; do
     [ -n "$v" ] || fail "order run: an expected line is missing (started/listening/ready)"
 done
 [ "$l2" -eq "$l2b" ] || fail "order run: pumpd's start line doesn't say it listens on $d5/pumpd.sock"
 # only the supervisor's own lines are ordered (see the header): pumpd and hub lines are relayed
 # through pipes and may be printed after the supervisor saw their socket
 [ "$l1" -lt "$l2" ] && [ "$l1" -lt "$l3" ] && [ "$l3" -lt "$l4" ] && [ "$l4" -lt "$l5" ] &&
-    [ "$l4" -lt "$l6" ] && [ "$l6" -lt "$l7" ] ||
-    fail "order run: out of order (lines $l1 $l2 $l3 $l4 $l5 $l6 $l7)"
+    [ "$l4" -lt "$l6" ] && [ "$l6" -lt "$l7" ] && [ "$l7" -lt "$l8" ] ||
+    fail "order run: out of order (lines $l1 $l2 $l3 $l4 $l5 $l6 $l7 $l8)"
 [ "$(grep -c '\[supervisor\] started hub pid' "$log")" -eq 1 ] || fail "order run: hub started more than once"
 w1=$(sed -n 's/.*\[supervisor\] pumpd\.sock ready after \([0-9]*\) ms; starting hub$/\1/p' "$log")
 w2=$(sed -n 's/.*\[supervisor\] hub\.sock ready after \([0-9]*\) ms; starting sampler$/\1/p' "$log")
@@ -306,7 +324,7 @@ kill -TERM "$sup"
 wait_until 5 '! alive "$sup"' || fail "order run: supervisor still running 5 s after SIGTERM"
 rc=0; wait "$sup" || rc=$?
 [ "$rc" -eq 0 ] || fail "order run: supervisor exited $rc"
-echo "12. in \"$d5\": pumpd listening -> hub started (waited ${w1} ms) -> hub.sock bound -> sampler started (waited ${w2} ms): PASS"
+echo "12. in \"$d5\": pumpd listening -> hub started (waited ${w1} ms) -> hub.sock bound -> sampler started (waited ${w2} ms) -> plantweb started: PASS"
 
 real=$(cd "$BIN" && pwd)
 d6="$root/d6"; mkdir -p "$d6"
@@ -542,4 +560,36 @@ wait_until 5 '! alive "$sup"' || fail "new data dir: supervisor still running 5 
 rc=0; wait "$sup" || rc=$?
 [ "$rc" -eq 0 ] || fail "new data dir: supervisor exited $rc"
 echo "21. data dir not there yet: created, plant.log starts with the start line: PASS"
+
+d15="$root/d15"; mkdir -p "$d15"
+log="$root/supervisor15.err"
+soak="$d15/plant.log"
+wport=$((wbase + 15))
+$RUNNER "$BIN/supervisor" -t -d "$d15" --sim --web-port $wport 2>"$log" &
+sup=$!; sups="$sups $sup"
+# status lines of a running hub (0 while plant.log doesn't exist yet)
+hub_up() { n=$(grep -c "kind=status name=hub pid=[1-9]" "$soak" 2>/dev/null); echo "${n:-0}"; }
+wait_until 10 '[ "$(statuses plantweb)" -ge 2 ] && [ "$(hub_up)" -ge 2 ]' ||
+    fail "plantweb run: fewer than 2 status lines for plantweb and the hub"
+w1=$(child_pid plantweb); kids="$kids $w1 $(child_pid pumpd) $(child_pid hub)"
+grep "kind=status name=plantweb pid=$w1 " "$soak" | tail -n 1 |
+    grep -Eq "^${lead}plantweb pid=$w1 running=1 up_s=[0-9]+ restarts=0 rss_kb=[1-9][0-9]* cpu_ms=[0-9]+ hb_age_ms=-?[0-9]+ hb=plantweb pid=$w1 records=[0-9]+ " ||
+    fail "plantweb run: its status line isn't in format or lacks its own heartbeat: $(grep 'name=plantweb' "$soak" | tail -n 1)"
+webpage() { curl -s -m 10 "http://127.0.0.1:$wport/"; }
+row_on() { webpage | grep -q "<td>$1</td><td><span class=\"dot on\"></span>running</td>"; }
+wait_until 5 'row_on pumpd && row_on hub && row_on plantweb' || fail "plantweb run: page rows don't show pumpd, hub and plantweb running"
+kill -9 "$w1"
+wait_until 5 'grep -q "kind=restart name=plantweb pid=[0-9]* restart=1\$" "$soak"' || fail "plantweb run: no kind=restart line after kill -9"
+grep -Eq "kind=exit name=plantweb pid=$w1 up_s=[0-9]+ how=signal:9 hung=0 then=restart_in_ms:[0-9]+\$" "$soak" ||
+    fail "plantweb run: no kind=exit line for the killed plantweb"
+w2=$(child_pid plantweb); kids="$kids $w2"
+[ -n "$w2" ] && [ "$w2" != "$w1" ] || fail "plantweb run: no new plantweb pid"
+wait_until 5 '[ "$(webpage | grep -c "Pump <b>SIMULATED</b>")" -eq 1 ]' || fail "plantweb run: the restarted plantweb doesn't serve the page"
+wait_until 5 'grep -q "kind=status name=plantweb pid=$w2 running=1 .* restarts=1 " "$soak"' || fail "plantweb run: no status line for the new pid with restarts=1"
+kill -TERM "$sup"
+wait_until 5 '! alive "$sup"' || fail "plantweb run: supervisor still running 5 s after SIGTERM"
+rc=0; wait "$sup" || rc=$?
+[ "$rc" -eq 0 ] || fail "plantweb run: supervisor exited $rc"
+grep -q "\[supervisor\] plantweb (pid $w2) exited 0 (EXIT_OK)" "$log" || fail "plantweb run: plantweb did not exit 0 on SIGTERM"
+echo "22. plantweb supervised: page served, rows show pumpd/hub running, in plant.log with its heartbeat; after kill -9: exit + restart lines, new pid $w2 serves the page; SIGTERM: exit 0: PASS"
 echo "it_supervisor: PASS"
