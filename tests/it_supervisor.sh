@@ -34,6 +34,9 @@
 #     DIR/pumpd.sock", "pumpd.sock ready", started hub, the hub's first line, "hub.sock ready",
 #     started sampler, in that order, and nothing else started in between. The hub only starts
 #     if the supervisor found the exact path string pumpd bound, so this also checks the lookup.
+# 13. a stale pumpd.sock (left by a pumpd killed with -9) doesn't start the hub early: pumpd is
+#     a stand-in that waits 1.5 s, then execs the real pumpd. The hub starts only after the real
+#     pumpd's "listening on" line, at least 1.5 s after pumpd started.
 # Every wait is bounded, so a broken supervisor fails the test instead of hanging it.
 set -eu
 BIN=${BIN:?BIN not set}
@@ -262,4 +265,30 @@ wait_until 5 '! alive "$sup"' || fail "order run: supervisor still running 5 s a
 rc=0; wait "$sup" || rc=$?
 [ "$rc" -eq 0 ] || fail "order run: supervisor exited $rc"
 echo "12. in \"$d5\": pumpd listening -> hub started (waited ${w1} ms) -> hub.sock bound -> sampler started (waited ${w2} ms): PASS"
+
+real=$(cd "$BIN" && pwd)
+d6="$root/d6"; mkdir -p "$d6"
+"$real/pumpd" --sim -d "$d6" 2>/dev/null &
+p0=$!; kids="$kids $p0"
+wait_until 5 '[ -S "$d6/pumpd.sock" ]' || fail "stale run: the first pumpd never bound its socket"
+kill -9 "$p0"; wait "$p0" 2>/dev/null || true
+[ -S "$d6/pumpd.sock" ] || fail "stale run: no stale pumpd.sock left after kill -9"
+bin6="$root/bin6"; mkdir -p "$bin6"
+cp "$BIN/supervisor" "$BIN/hub" "$BIN/sampler" "$bin6/"
+printf '#!/bin/sh\nsleep 1.5\nexec "%s/pumpd" "$@"\n' "$real" >"$bin6/pumpd"; chmod +x "$bin6/pumpd"
+log="$root/supervisor6.err"
+$RUNNER "$bin6/supervisor" -t -d "$d6" --sim 2>"$log" &
+sup=$!; sups="$sups $sup"
+wait_until 10 'grep -q "\[supervisor\] started hub pid" "$log"' || fail "stale run: hub never started"
+l1=$(at "listening on $d6/pumpd.sock")
+l2=$(at "[supervisor] started hub pid")
+[ -n "$l1" ] && [ "$l1" -lt "$l2" ] || fail "stale run: hub started before pumpd was listening (stale socket counted as ready)"
+early=$(( $(line_ms "$(grep -F '[supervisor] started hub pid' "$log")") - $(line_ms "$(grep -F '[supervisor] started pumpd pid' "$log")") ))
+[ "$early" -ge 1400 ] || fail "stale run: hub started ${early} ms after pumpd (stand-in waits 1500 ms)"
+pp=$(child_pid pumpd); hp=$(child_pid hub); kids="$kids $pp $hp"
+kill -TERM "$sup"
+wait_until 5 '! alive "$sup"' || fail "stale run: supervisor still running 5 s after SIGTERM"
+rc=0; wait "$sup" || rc=$?
+[ "$rc" -eq 0 ] || fail "stale run: supervisor exited $rc"
+echo "13. stale pumpd.sock: hub started ${early} ms after pumpd, after it was really listening: PASS"
 echo "it_supervisor: PASS"
