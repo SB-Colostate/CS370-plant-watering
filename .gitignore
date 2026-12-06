@@ -4,3 +4,7 @@ build-asan/
 # Raw Claude transcripts: submitted privately on Canvas, never pushed (public repo; they contain
 # personal account details). Each partner keeps theirs here locally if they want it out of git.
 cs370_plant_feeder/transcripts/sam/
+
+# Soak evidence: plant.plog is ~10 MB of binary and the repo is public. It goes to Canvas with the
+# transcripts if needed; the rest of the folder is reviewed and committed by name (docs/soak.md).
+cs370_plant_feeder/docs/evidence/soak-*/plant.plog
