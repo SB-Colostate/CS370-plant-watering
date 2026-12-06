@@ -69,6 +69,8 @@
 #     with its last heartbeat, then kind=exit with hung=1
 # 20. plant.log a symlink to /dev/full (every write fails): one stderr line, and the supervisor
 #     keeps supervising (children up, exit 0 on SIGTERM)
+# 21. a data dir that doesn't exist yet: the supervisor creates it, and plant.log gets the start
+#     line and status rounds (it is opened before pumpd, which would create the dir later)
 # Every wait is bounded, so a broken supervisor fails the test instead of hanging it.
 set -eu
 BIN=${BIN:?BIN not set}
@@ -524,4 +526,18 @@ wait_until 5 '! alive "$sup"' || fail "/dev/full run: supervisor still running 5
 rc=0; wait "$sup" || rc=$?
 [ "$rc" -eq 0 ] || fail "/dev/full run: supervisor exited $rc"
 echo "20. plant.log on /dev/full: one stderr line ($(grep -E 'soak log .*write failed' "$log" | sed 's/.*: write failed: /write failed: /')), supervision went on, exit 0: PASS"
+
+d14="$root/plant data" # not created yet (like ~/plant-data on a fresh Pi)
+log="$root/supervisor14.err"
+$RUNNER "$BIN/supervisor" -t -d "$d14" --sim 2>"$log" &
+sup=$!; sups="$sups $sup"
+wait_until 10 '[ "$(grep -c "kind=status name=supervisor " "$d14/plant.log" 2>/dev/null || true)" -ge 1 ]' ||
+    fail "new data dir: no status line in plant.log"
+head -n 1 "$d14/plant.log" | grep -q " kind=start pid=$sup " || fail "new data dir: plant.log doesn't start with the start line"
+grep -Eq "soak log .*(mkdir|open|write) failed" "$log" && fail "new data dir: $(grep 'soak log' "$log")"
+kill -TERM "$sup"
+wait_until 5 '! alive "$sup"' || fail "new data dir: supervisor still running 5 s after SIGTERM"
+rc=0; wait "$sup" || rc=$?
+[ "$rc" -eq 0 ] || fail "new data dir: supervisor exited $rc"
+echo "21. data dir not there yet: created, plant.log starts with the start line: PASS"
 echo "it_supervisor: PASS"

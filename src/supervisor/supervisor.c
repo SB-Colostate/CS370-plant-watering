@@ -43,6 +43,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/signalfd.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -489,6 +490,12 @@ static void soak_open(void)
     if (n < 0 || (size_t)n >= sizeof path) {
         errno = ENAMETOOLONG;
         soak_fail("open");
+        return;
+    }
+    /* The supervisor opens plant.log before any child runs, so on a fresh data dir nobody has
+     * created it yet (pumpd and the store would, later). Same mode as theirs. */
+    if (mkdir(dir, 0755) < 0 && errno != EEXIST) {
+        soak_fail("mkdir");
         return;
     }
     soak_fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
