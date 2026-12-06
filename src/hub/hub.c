@@ -193,7 +193,7 @@ int main(int argc, char **argv)
     /* A heartbeat write to a pipe whose reader is gone must fail with EPIPE, not kill the hub. */
     struct sigaction ign = {.sa_handler = SIG_IGN};
     sigaction(SIGPIPE, &ign, NULL);
-    struct hb hb;
+    struct hb hb; /* nothing is written until the main loop: see "FIRST heartbeat" below */
     if (hb_init(&hb, hb_fd) < 0) {
         fprintf(stderr, "hub: --heartbeat-fd %d: not usable\n", hb_fd);
         return EXIT_USAGE;
@@ -232,6 +232,11 @@ int main(int argc, char **argv)
     unsigned long received = 0, rejected = 0, acks = 0, ack_rejected = 0;
     rc = EXIT_OK;
     while (!stop && rc == EXIT_OK) {
+        /* The FIRST heartbeat means "ready": it is only written here, after store_open, the log
+         * replay (water_open) and the bind of hub.sock, and before the first poll, so it isn't
+         * held back by datagrams that queued while the log was replayed. A supervisor can use
+         * "no first heartbeat yet" as "still starting" (a long replay on the Pi 3). */
+        beat(&hb, mono_ns(), &w, &s, received, rejected);
         int due = store_sync_due_ms(&s);
         int timeout = (due < 0 || due > 1000) ? 1000 : due;
         int hb_due = hb_due_ms(&hb, mono_ns());
@@ -304,7 +309,6 @@ int main(int argc, char **argv)
             rc = water_tick(&w);
         if (rc == EXIT_OK)
             rc = store_maybe_sync(&s);
-        beat(&hb, mono_ns(), &w, &s, received, rejected);
     }
 
     int wrc = water_close(&w);
