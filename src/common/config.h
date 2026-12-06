@@ -54,6 +54,11 @@
 
 /* plantweb: the read-only status page on the LAN (docs/plantweb.md). */
 #define CFG_WEB_PORT 8370
+/* A client must send its request AND read the whole reply within this, or it is dropped, so a
+ * slow or idle client can't tie up a slot. The page is small and on the LAN. UNMEASURED. */
+#define CFG_WEB_CLIENT_TIMEOUT_MS 3000
+#define CFG_WEB_REQ_MAX           2048 /* request bytes (line + headers); more: dropped */
+#define CFG_WEB_MAX_CLIENTS       16   /* at once; more wait in the listen backlog */
 
 /* Pump safety (CLAUDE.md hard constraint): no single pump run may exceed 10 minutes. Enforced by
  * the pump-control layer and the supervisor; the engine only refuses to ask for more.

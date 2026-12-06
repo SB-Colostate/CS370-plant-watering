@@ -18,11 +18,105 @@
 #include <string.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "common/config.h"
 #include "common/exitcodes.h"
 #include "common/paths.h"
+
+/* One connection. A client sends one request, gets one reply and is closed (Connection: close).
+ * Everything is non-blocking in one poll() loop, so no client can stall the others. */
+struct client {
+    int fd;              /* -1: free slot */
+    int64_t deadline_ms; /* accepted + CFG_WEB_CLIENT_TIMEOUT_MS: dropped if not done by then */
+    char req[CFG_WEB_REQ_MAX];
+    size_t req_len;
+};
+
+static struct client clients[CFG_WEB_MAX_CLIENTS];
+static unsigned nclients;
+
+/* Counters, for the heartbeat. */
+static struct {
+    unsigned long accepted, requests, dropped;
+} st;
+
+static int64_t now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* Closes a client. dropped: it timed out, sent too much or broke off (counted). */
+static void client_close(struct client *c, bool dropped)
+{
+    close(c->fd);
+    c->fd = -1;
+    nclients--;
+    if (dropped)
+        st.dropped++;
+}
+
+/* The request is complete once the blank line after its headers has arrived. */
+static bool request_complete(const struct client *c)
+{
+    return memmem(c->req, c->req_len, "\r\n\r\n", 4) || memmem(c->req, c->req_len, "\n\n", 2);
+}
+
+/* Accepts as many waiting connections as there are free slots. */
+static void accept_all(int lfd, int64_t now)
+{
+    while (nclients < CFG_WEB_MAX_CLIENTS) {
+        int fd = accept4(lfd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        if (fd < 0) {
+            if (errno == EINTR || errno == ECONNABORTED)
+                continue;
+            if (errno != EAGAIN && errno != EWOULDBLOCK)
+                fprintf(stderr, "plantweb: accept: %s\n", strerror(errno));
+            return;
+        }
+        struct client *c = clients;
+        while (c->fd >= 0)
+            c++; /* there is a free slot: nclients < CFG_WEB_MAX_CLIENTS */
+        c->fd = fd;
+        c->deadline_ms = now + CFG_WEB_CLIENT_TIMEOUT_MS;
+        c->req_len = 0;
+        nclients++;
+        st.accepted++;
+    }
+}
+
+/* Reads what the client has sent. A request longer than CFG_WEB_REQ_MAX, or a client that
+ * closes or fails before finishing it, is dropped without a reply. */
+static void client_read(struct client *c)
+{
+    for (;;) {
+        ssize_t n = recv(c->fd, c->req + c->req_len, sizeof c->req - c->req_len, 0);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            if (errno != EAGAIN && errno != EWOULDBLOCK)
+                client_close(c, true);
+            return;
+        }
+        if (n == 0) {
+            client_close(c, true);
+            return;
+        }
+        c->req_len += (size_t)n;
+        if (request_complete(c)) {
+            st.requests++;
+            client_close(c, false); /* nothing is served yet */
+            return;
+        }
+        if (c->req_len == sizeof c->req) {
+            client_close(c, true);
+            return;
+        }
+    }
+}
 
 static void usage(void)
 {
@@ -113,25 +207,54 @@ int main(int argc, char **argv)
     fprintf(stderr, "plantweb: pid %ld, data dir %s, listening on port %d (read-only)\n",
             (long)getpid(), dir, port);
 
+    for (unsigned i = 0; i < CFG_WEB_MAX_CLIENTS; i++)
+        clients[i].fd = -1;
     bool stop = false;
     int rc = EXIT_OK;
     while (!stop) {
-        struct pollfd pfd[2] = {{.fd = sig, .events = POLLIN}, {.fd = lfd, .events = POLLIN}};
-        if (poll(pfd, 2, 1000) < 0) {
+        int64_t now = now_ms();
+        /* Wake up for the earliest client deadline, and at least once a second. */
+        int timeout = 1000;
+        struct pollfd pfd[2 + CFG_WEB_MAX_CLIENTS];
+        struct client *who[2 + CFG_WEB_MAX_CLIENTS];
+        nfds_t n = 0;
+        pfd[n++] = (struct pollfd){.fd = sig, .events = POLLIN};
+        /* With every slot taken, new connections wait in the backlog until one frees up. */
+        pfd[n++] = (struct pollfd){.fd = nclients < CFG_WEB_MAX_CLIENTS ? lfd : -1, .events = POLLIN};
+        for (unsigned i = 0; i < CFG_WEB_MAX_CLIENTS; i++) {
+            struct client *c = &clients[i];
+            if (c->fd < 0)
+                continue;
+            int64_t left = c->deadline_ms - now;
+            if (left < timeout)
+                timeout = left < 0 ? 0 : (int)left;
+            who[n] = c;
+            pfd[n++] = (struct pollfd){.fd = c->fd, .events = POLLIN};
+        }
+        if (poll(pfd, n, timeout) < 0) {
             if (errno == EINTR)
                 continue;
             perror("plantweb: poll");
             rc = EXIT_SYSERR;
             break;
         }
+        now = now_ms();
         if (pfd[0].revents & POLLIN)
             stop = true;
-        if (pfd[1].revents & POLLIN) {
-            int c = accept4(lfd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
-            if (c >= 0)
-                close(c); /* nothing is served yet */
-        }
+        for (nfds_t i = 2; i < n; i++)
+            if (pfd[i].revents)
+                client_read(who[i]);
+        for (unsigned i = 0; i < CFG_WEB_MAX_CLIENTS; i++)
+            if (clients[i].fd >= 0 && now >= clients[i].deadline_ms)
+                client_close(&clients[i], true);
+        if (pfd[1].revents & POLLIN)
+            accept_all(lfd, now);
     }
+    for (unsigned i = 0; i < CFG_WEB_MAX_CLIENTS; i++)
+        if (clients[i].fd >= 0)
+            client_close(&clients[i], false);
+    fprintf(stderr, "plantweb: accepted=%lu requests=%lu dropped=%lu\n", st.accepted, st.requests,
+            st.dropped);
     close(lfd);
     close(sig);
     fprintf(stderr, "plantweb: exit %d\n", rc);
