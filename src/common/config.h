@@ -45,6 +45,10 @@
 #define CFG_TEST_BACKOFF_MAX_MS   1000
 #define CFG_TEST_STABLE_UPTIME_MS 3000
 #define CFG_TEST_START_WAIT_MS    1000
+/* 2x the 1 s heartbeat period, so normal jitter never kills a child in a test; the startup value
+ * leaves room for a stand-in that first beats after 3 s (tests/it_supervisor.sh). */
+#define CFG_TEST_HEARTBEAT_TIMEOUT_MS 2000
+#define CFG_TEST_HEARTBEAT_STARTUP_MS 4000
 
 /* Pump safety (CLAUDE.md hard constraint): no single pump run may exceed 10 minutes. Enforced by
  * the pump-control layer and the supervisor; the engine only refuses to ask for more.

@@ -38,9 +38,10 @@
 # 13. a stale pumpd.sock (left by a pumpd killed with -9) doesn't start the hub early: pumpd is
 #     a stand-in that waits 1.5 s, then execs the real pumpd. The hub starts only after the real
 #     pumpd's "listening on" line, at least 1.5 s after pumpd started.
-# 14. pumpd never creates its socket (a stand-in that prints "tick N" every 200 ms): after the
-#     -t start wait (CFG_TEST_START_WAIT_MS, 1000 ms) the timeout is logged once, the hub and
-#     sampler never start, the supervisor stays up and keeps relaying ticks (not blocked).
+# 14. pumpd never creates its socket (a stand-in that prints "tick N" every 200 ms and beats on
+#     fd 3, so the heartbeat watchdog leaves it alone): after the -t start wait
+#     (CFG_TEST_START_WAIT_MS, 1000 ms) the timeout is logged once, the hub and sampler never
+#     start, the supervisor stays up and keeps relaying ticks (not blocked).
 # 15. SIGTERM while the hub's first start still waits for pumpd.sock (same stand-in, before the
 #     timeout): the hub and sampler are logged as never started, nothing is started after the
 #     SIGTERM, the supervisor exits 0 within 2 s and no child is left.
@@ -306,7 +307,8 @@ echo "13. stale pumpd.sock: hub started ${early} ms after pumpd, after it was re
 start_wait_ms=1000 # CFG_TEST_START_WAIT_MS (-t)
 bin7="$root/bin7"; mkdir -p "$bin7"
 cp "$BIN/supervisor" "$BIN/hub" "$BIN/sampler" "$bin7/"
-printf '#!/bin/sh\ni=0\nwhile :; do i=$((i + 1)); echo "tick $i" >&2; sleep 0.2; done\n' >"$bin7/pumpd"
+# alive (it writes heartbeats on fd 3, the --heartbeat-fd the supervisor passes) but never binds
+printf '#!/bin/sh\ni=0\nwhile :; do i=$((i + 1)); echo "tick $i" >&2; echo "pumpd tick $i" >&3; sleep 0.2; done\n' >"$bin7/pumpd"
 chmod +x "$bin7/pumpd"
 d7="$root/d7"; mkdir -p "$d7"
 log="$root/supervisor7.err"
