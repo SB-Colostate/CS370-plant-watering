@@ -30,7 +30,8 @@ int hb_init(struct hb *hb, int fd);
 /* Write one line, made from fmt like printf, with a newline added (fmt has none). Does nothing if
  * the heartbeat is off or the last beat was less than CFG_HEARTBEAT_PERIOD_MS ago; the first call
  * always beats. now_ns is the caller's CLOCK_MONOTONIC time (passed in so tests need no sleep).
- * Never blocks. Call it on every pass of the daemon's loop. */
+ * Never blocks: if the pipe is full the beat is skipped. Any other write error prints one line
+ * to stderr and turns the heartbeat off (hb_on false). Call it on every pass of the daemon's loop. */
 void hb_beat(struct hb *hb, uint64_t now_ns, const char *fmt, ...)
     __attribute__((format(printf, 3, 4)));
 

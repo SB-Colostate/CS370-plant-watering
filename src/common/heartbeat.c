@@ -1,9 +1,11 @@
 #include "common/heartbeat.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <string.h>
 #include <unistd.h>
 
 #include "common/config.h"
@@ -52,9 +54,14 @@ void hb_beat(struct hb *hb, uint64_t now_ns, const char *fmt, ...)
     if ((size_t)n > sizeof line - 2)
         n = (int)(sizeof line - 2); /* cut short */
     line[n++] = '\n';
-    /* O_NONBLOCK (hb_init): this never waits for the reader. */
-    ssize_t w = write(hb->fd, line, (size_t)n);
-    (void)w;
+    /* O_NONBLOCK (hb_init): this never waits for the reader. A full pipe means the supervisor
+     * is behind, not gone: skip this beat and try again next period. */
+    if (write(hb->fd, line, (size_t)n) < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
+        errno != EINTR) {
+        /* EPIPE (the supervisor closed its end), EBADF, ...: report once and stop for good. */
+        fprintf(stderr, "heartbeat: fd %d: %s; heartbeat off\n", hb->fd, strerror(errno));
+        hb->fd = -1;
+    }
 }
 
 bool hb_on(const struct hb *hb)
