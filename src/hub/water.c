@@ -191,6 +191,10 @@ int water_tick(struct water *w)
     int rc = from_engine(w, &out);
     if (rc != 0)
         return rc;
+    /* Read the clock again: eng_tick may have just started the pump, and pump_start() stamped
+     * the run with a LATER mono_ns() than `now`. Passing the older `now` to pump control looks
+     * like time going backwards, which it treats as "forever" (CAP) by design. */
+    now = mono_ns();
     struct pump_report rep;
     pump_hub_alive(&w->pc, now, &rep);
     if ((rc = from_pump(w, &rep)) != 0)
