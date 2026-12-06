@@ -28,6 +28,28 @@
 static volatile sig_atomic_t stop;
 static void on_signal(int sig) { (void)sig; stop = 1; }
 
+/* ms until the next heartbeat is due (rounded up), or -1 if heartbeats are off. */
+static int hb_due_ms(const struct hb *hb, uint64_t now)
+{
+    if (!hb_on(hb))
+        return -1;
+    if (!hb->beaten)
+        return 0;
+    uint64_t due = hb->last_ns + (uint64_t)CFG_HEARTBEAT_PERIOD_MS * 1000000u;
+    return now >= due ? 0 : (int)((due - now + 999999u) / 1000000u);
+}
+
+/* One status line (docs/pumpd.md "Heartbeat"): counters since start, and the engine's phase,
+ * or phase=none while the engine isn't running. */
+static void beat(struct hb *hb, uint64_t now, const struct water *w, const struct store *s,
+                 unsigned long received, unsigned long rejected)
+{
+    hb_beat(hb, now, "hub pid=%ld received=%lu rejected=%lu records=%u syncs=%llu max_sync_us=%llu phase=%s",
+            (long)getpid(), received, rejected, s->next_seq, (unsigned long long)s->syncs,
+            (unsigned long long)s->max_sync_us,
+            w->engine_ready ? eng_phase_name(eng_phase(&w->e)) : "none");
+}
+
 static uint64_t mono_ns(void)
 {
     struct timespec ts;
@@ -212,6 +234,9 @@ int main(int argc, char **argv)
     while (!stop && rc == EXIT_OK) {
         int due = store_sync_due_ms(&s);
         int timeout = (due < 0 || due > 1000) ? 1000 : due;
+        int hb_due = hb_due_ms(&hb, mono_ns());
+        if (hb_due >= 0 && hb_due < timeout)
+            timeout = hb_due; /* so a beat is never a whole loop late */
         struct pollfd pfd = {.fd = sock, .events = POLLIN};
         int pr = poll(&pfd, 1, timeout);
         if (pr < 0 && errno != EINTR) {
@@ -279,6 +304,7 @@ int main(int argc, char **argv)
             rc = water_tick(&w);
         if (rc == EXIT_OK)
             rc = store_maybe_sync(&s);
+        beat(&hb, mono_ns(), &w, &s, received, rejected);
     }
 
     int wrc = water_close(&w);
