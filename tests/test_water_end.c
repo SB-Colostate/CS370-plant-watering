@@ -167,25 +167,28 @@ static void test_restore_end_does_not_clear_a_lockout(void)
 
 /* ---------------------------------------------------------------- live */
 
-static void sample(int32_t soil, int32_t dist)
+static bool GOT_START; /* a START was requested by any call since step() began */
+
+static void checked(void)
 {
-    struct record r = {.sensor_id = SENSOR_SOIL, .mono_ns = T, .value = soil};
-    eng_on_sample(&E, &r, &O);
     CHECK(eng_check_output(&E, &O) == NULL);
-    r = (struct record){.sensor_id = SENSOR_LEVEL, .mono_ns = T, .value = dist};
-    eng_on_sample(&E, &r, &O);
-    CHECK(eng_check_output(&E, &O) == NULL);
+    GOT_START |= O.request == ENG_REQ_START;
 }
 
 /* One second of readings and a tick; returns whether a START was requested in it. */
 static bool step(int32_t soil, int32_t dist)
 {
+    GOT_START = false;
     T += SEC;
-    sample(soil, dist);
-    bool started = O.request == ENG_REQ_START;
+    struct record r = {.sensor_id = SENSOR_SOIL, .mono_ns = T, .value = soil};
+    eng_on_sample(&E, &r, &O);
+    checked();
+    r = (struct record){.sensor_id = SENSOR_LEVEL, .mono_ns = T, .value = dist};
+    eng_on_sample(&E, &r, &O);
+    checked();
     eng_tick(&E, T, &O);
-    CHECK(eng_check_output(&E, &O) == NULL);
-    return started || O.request == ENG_REQ_START;
+    checked();
+    return GOT_START;
 }
 
 /* Healthy and dry until the engine asks for water; returns after the START (or n steps). */

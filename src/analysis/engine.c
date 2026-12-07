@@ -618,6 +618,10 @@ uint64_t eng_next_deadline_ns(const struct eng *e)
 void eng_set_pump_available(struct eng *e, bool available)
 {
     e->pump_unavailable = !available;
+    /* Before live input (the hub's startup) it is part of the starting state, like the sensor
+     * blocks eng_init sets: no BLOCKS record for it. Once live, update_blocks logs every change. */
+    if (e->params_ok && !e->live)
+        e->blocks = available ? e->blocks & ~ENG_BLK_PUMP_UNAVAILABLE : e->blocks | ENG_BLK_PUMP_UNAVAILABLE;
 }
 
 void eng_on_watering_started(struct eng *e, uint64_t now_ns, struct eng_out *out)

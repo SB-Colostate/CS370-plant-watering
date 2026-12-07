@@ -32,7 +32,8 @@ static uint64_t T;
 static void fake_listen(void)
 {
     struct sockaddr_un a = {.sun_family = AF_UNIX};
-    snprintf(a.sun_path, sizeof a.sun_path, "%s/%s", dir, PUMPD_SOCK_FILE);
+    int n = snprintf(a.sun_path, sizeof a.sun_path, "%.80s/%s", dir, PUMPD_SOCK_FILE);
+    CHECK(n > 0 && (size_t)n < sizeof a.sun_path);
     lfd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK, 0);
     CHECK(lfd >= 0);
     CHECK(bind(lfd, (struct sockaddr *)&a, sizeof a) == 0);
@@ -158,6 +159,7 @@ static void test_run_matched_by_seq(void)
     CHECK(next() == 0);
     /* The next run gets a new seq. */
     CHECK(pumplink_start(&L, T, 3000) == 0);
+    CHECK(fake_recv(&m) && m.type == PM_ALIVE); /* sent by next() above: 3 s since the START */
     CHECK(fake_recv(&m) && m.type == PM_START && m.seq == seq + 1);
     teardown();
 }
