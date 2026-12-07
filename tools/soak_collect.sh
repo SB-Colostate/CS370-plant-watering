@@ -78,6 +78,11 @@ else
     echo "no page.html: plantweb not reachable (curl exit $rc) and no ~/plant-page.html" >"$out/page-source.txt"
 fi
 
+# What tools/soak.sh wrote at T0 and during the run (start, check, fault-*, note, end), if any.
+for f in soak-T0.txt soak-notes.txt; do
+    [ ! -f "$HOME/$f" ] || cp -p "$HOME/$f" "$out/"
+done
+
 # Which code, and the machine.
 {
     echo "collected: $(date)"

@@ -9,7 +9,7 @@ dry), it stops and locks out until a person looks at it. Details: `DESIGN.md` (Â
 changed since M2), `PROBLEM.md`, `docs/engine-hub-integration.md`, `docs/pumpd.md`.
 
 > **Status (Dec 2026).** The pump is **simulated**: pump control drives a file (`pump.sim`) instead
-> of a relay. The supervisor is not built yet. Every `CFG_ENG_*` threshold in
+> of a relay. Every `CFG_ENG_*` threshold in
 > `src/common/config.h` marked `UNMEASURED` is a placeholder until calibrated on the real pot.
 > The steps below were run on x86_64 Linux (Kali WSL2, gcc 14). **Not yet verified on a clean Pi.**
 
@@ -106,7 +106,13 @@ supervisor and a fail-OFF relay circuit cover that (outstanding, hardware).
 | `tests/` | unit tests (`test_*.c`) and integration scripts (`it_*.sh`) |
 | `arduino/`, `tools/` | Uno firmware; M2 bring-up script (Python, not part of the product) |
 
+## Run it for real (soak)
+
+The 48-hour soak runs everything under the supervisor as a systemd user service, pump SIMULATED:
+`docs/soak.md` (quick path: `tools/soak.sh install`, `preflight`, `practice`, `start`). Not run on
+the Pi yet.
+
 ## Not built yet
 
-Supervisor (restarts, heartbeat log), the GPIO relay backend, the 48-hour soak, power-pull trials.
-No commands are listed for them on purpose.
+The GPIO relay backend, power-pull trials. No commands are listed for them on purpose.
+The 48-hour soak has its steps (above) but has not been run yet.
