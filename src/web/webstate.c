@@ -60,6 +60,7 @@ static enum eng_event_kind eng_kind_of(const struct record *r)
     case REC_EV_PHASE: return ENG_EV_PHASE;
     case REC_EV_BLOCKS: return ENG_EV_BLOCKS;
     case REC_EV_ACK_SAVED: return ENG_EV_ACK_SAVED;
+    case REC_EV_WATER_END: return ENG_EV_WATER_END;
     default: return ENG_EV_NONE;
     }
 }

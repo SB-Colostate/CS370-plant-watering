@@ -366,6 +366,8 @@ static void update_blocks(struct eng *e, struct eng_out *out)
         b |= ENG_BLK_SOIL_RAIL;
     if (e->res != ENG_RES_OK)
         b |= ENG_BLK_RESERVOIR_LOW;
+    if (e->pump_unavailable)
+        b |= ENG_BLK_PUMP_UNAVAILABLE;
 
     /* Warm-up: both sensors fresh, without a break, for warmup_ms. Only once, after start. */
     if (!e->warm_done) {
@@ -613,6 +615,11 @@ uint64_t eng_next_deadline_ns(const struct eng *e)
 
 /* ---------------------------------------------------------------- inputs (pump control) */
 
+void eng_set_pump_available(struct eng *e, bool available)
+{
+    e->pump_unavailable = !available;
+}
+
 void eng_on_watering_started(struct eng *e, uint64_t now_ns, struct eng_out *out)
 {
     engi_out_reset(out);
@@ -637,6 +644,8 @@ void eng_on_watering_stopped(struct eng *e, uint64_t now_ns, uint32_t ran_ms, en
 {
     engi_out_reset(out);
     note_time(e, now_ns);
+    if (e->phase == ENG_START_REQUESTED || e->phase == ENG_WATERING)
+        engi_history_ran(e, (int64_t)e->requested_ns, ran_ms); /* the cap counts max(dose, ran) */
     if (e->phase == ENG_START_REQUESTED) {
         if (ran_ms == 0 && e->stop_requested) {
             end_watering(e); /* our cancel, confirmed before any water moved */
@@ -747,6 +756,7 @@ const char *eng_block_name(uint32_t one_bit)
     case ENG_BLK_WARMUP: return "WARMUP";
     case ENG_BLK_RATE_LIMIT: return "RATE_LIMIT";
     case ENG_BLK_DAILY_CAP: return "DAILY_CAP";
+    case ENG_BLK_PUMP_UNAVAILABLE: return "PUMP_UNAVAILABLE";
     }
     return "?";
 }

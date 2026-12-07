@@ -114,10 +114,13 @@ enum {
     ENG_BLK_WARMUP = 1u << 5,        /* not enough fresh data since start */
     ENG_BLK_RATE_LIMIT = 1u << 6,    /* last watering started < min_interval_ms ago */
     ENG_BLK_DAILY_CAP = 1u << 7,     /* daily_dose_ms used up */
+    ENG_BLK_PUMP_UNAVAILABLE = 1u << 8, /* pump control (pumpd) not connected: eng_set_pump_available */
 };
-#define ENG_BLK_ALL 0xFFu
+#define ENG_BLK_ALL 0x1FFu
 /* Blocks that also STOP a watering in progress. RATE_LIMIT and DAILY_CAP are not among them:
- * they are set by the start itself. */
+ * they are set by the start itself. Nor is PUMP_UNAVAILABLE: if the link to pump control drops
+ * during a watering, the hub reports that as ENG_STOP_ACT_FAIL (an ACTUATOR lockout), because
+ * nobody can say what the pump did. */
 #define ENG_BLK_SAFETY                                                                     \
     (ENG_BLK_SOIL_STALE | ENG_BLK_LEVEL_STALE | ENG_BLK_LEVEL_NO_ECHO | ENG_BLK_SOIL_RAIL | \
      ENG_BLK_RESERVOIR_LOW)
@@ -162,7 +165,7 @@ enum eng_stop {
     ENG_STOP_DOSE_DONE = 1, /* ran the requested dose */
     ENG_STOP_REQUESTED = 2, /* stopped because the engine sent ENG_REQ_STOP */
     ENG_STOP_CAP = 3,       /* its own hard cap fired */
-    ENG_STOP_ACT_FAIL = 4,  /* could not switch the pump */
+    ENG_STOP_ACT_FAIL = 4,  /* could not switch the pump, or lost contact with it */
 };
 
 /* ---------------------------------------------------------------- outputs */
@@ -186,7 +189,18 @@ enum eng_event_kind {
     ENG_EV_ACK = 6,          /* a person cleared the lockout; value = the reason it had; durable */
     ENG_EV_ACK_SAVED = 7,    /* the ACK just before it was saved durably; value = the same reason;
                               * durable. Emitted only after the hub confirmed the ACK's save. */
+    ENG_EV_WATER_END = 8,    /* for eng_restore_event only (the engine never emits it): pump control
+                              * reported how long the relay was really on. value = ENG_WATER_END_VALUE */
 };
+/* WATER_END value: the measured runtime in ms (capped at 2^24 - 1) in the low 24 bits, pump
+ * control's reason (enum pump_end) in the top 8. It only ever makes the daily cap STRICTER (each
+ * watering counts max(dose, ran)); it closes nothing: a WATER_INTENT is still closed only by a DIAG
+ * or LOCKOUT, so a missing or corrupt WATER_END cannot clear a fault or free capacity. */
+#define ENG_WATER_END_MS_MAX 0xFFFFFFu
+#define ENG_WATER_END_VALUE(ran_ms, why) \
+    ((int32_t)((((uint32_t)(why) & 0xFFu) << 24) | ((ran_ms) > ENG_WATER_END_MS_MAX ? ENG_WATER_END_MS_MAX : (uint32_t)(ran_ms))))
+#define ENG_WATER_END_RAN_MS(value) ((uint32_t)(value) & ENG_WATER_END_MS_MAX)
+#define ENG_WATER_END_WHY(value) ((uint32_t)(value) >> 24)
 /* Every watering attempt (WATER_INTENT) is closed by exactly one durable DIAG or LOCKOUT event.
  * After a restart, an intent with neither is an unfinished watering. */
 
@@ -282,6 +296,8 @@ struct eng {
     bool r_locked;            /* a lockout replayed with no confirmed ACK after it */
     enum eng_lock r_lock_reason;
     bool r_ack;               /* the record replayed last was an ACK of r_lock_reason */
+    uint64_t r_intent_c;      /* continuous time of the open intent (r_open) in pending[] */
+    bool pump_unavailable;    /* eng_set_pump_available(false): blocks a start */
 
     uint32_t inconclusive_run; /* INCONCLUSIVE results since the last OK or ACK */
     bool ack_pending;          /* ACK emitted, not yet confirmed saved by the hub */
@@ -326,7 +342,8 @@ void eng_on_sample(struct eng *e, const struct record *r, struct eng_out *out);
  *   - eng_restore_done() once at the end, and handle its output like any other (it may lock out
  *     and request STOP). The first live input calls it if the hub forgets.
  * What is rebuilt:
- *   - rate limit and daily cap, from WATER_INTENT;
+ *   - rate limit and daily cap, from WATER_INTENT, each counting max(dose, ran) when a WATER_END
+ *     follows it before it is closed (ran = the runtime pump control measured);
  *   - a lockout, from LOCKOUT, or derived from a fault DIAG or from the INCONCLUSIVE run reaching
  *     max_inconclusive (in case the LOCKOUT record itself was lost). Only a CONFIRMED
  *     acknowledgement clears it: an ACK of the current lock reason IMMEDIATELY followed by an
@@ -363,6 +380,12 @@ void eng_restore_done(struct eng *e, struct eng_out *out);
 void eng_acknowledge(struct eng *e, uint64_t now_ns, struct eng_out *out);
 void eng_ack_saved(struct eng *e, uint64_t now_ns, struct eng_out *out);
 void eng_ack_committed(struct eng *e, uint64_t now_ns, struct eng_out *out);
+
+/* Whether pump control (pumpd) is connected and can take a START. Starts out available (true),
+ * so an engine used on its own behaves as before; the hub sets it false before its first live
+ * input and true once pumpd has accepted it. While false, ENG_BLK_PUMP_UNAVAILABLE blocks a new
+ * watering (from the next input call on); it never stops one (see ENG_BLK_SAFETY). */
+void eng_set_pump_available(struct eng *e, bool available);
 
 /* Call at least once per second, and at eng_next_deadline_ns(). Drives the time-based rules. */
 void eng_tick(struct eng *e, uint64_t now_ns, struct eng_out *out);

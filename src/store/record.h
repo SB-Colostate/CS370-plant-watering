@@ -39,9 +39,13 @@ enum {
     REC_EV_ACK_SAVED = 11,      /* value = the lock reason; durable; written only after the ACK
                                  * just before it was saved durably. Replay clears a lockout only
                                  * for an ACK immediately followed by its ACK_SAVED. */
+    REC_EV_WATER_END = 12,      /* pump control (pumpd) reported a run ended: value =
+                                 * ENG_WATER_END_VALUE(ran ms, enum pump_end) (engine.h); durable.
+                                 * Logged by the hub before it tells the engine. Only makes the
+                                 * daily cap stricter; it never closes a WATER_INTENT. */
 };
 /* The kind is stored in the top 4 bits of flags. */
-_Static_assert(REC_EV_ACK_SAVED <= 15, "event kinds must fit in 4 bits");
+_Static_assert(REC_EV_WATER_END <= 15, "event kinds must fit in 4 bits");
 
 #define REC_EVENT_FLAGS(kind) ((uint8_t)(REC_F_EVENT | ((unsigned)(kind) << 4)))
 #define REC_EVENT_KIND(flags) ((unsigned)(flags) >> 4)

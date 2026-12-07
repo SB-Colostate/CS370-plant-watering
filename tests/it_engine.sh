@@ -1,11 +1,12 @@
 #!/bin/sh
 # End to end through the REAL processes: fake Uno -> FIFO -> sampler -> Unix socket -> hub (store,
-# watering engine, pump control with the SIMULATED relay file) -> plant.plog -> plantctl.
+# watering engine) -> pumpd (pump control, the SIMULATED relay file) -> plant.plog -> plantctl.
 # Short engine timings (hub -t). Everything here is simulated; no hardware is involved.
-#  1. a full watering cycle ends with DIAG OK, and the intent was saved before the relay went on;
+#  1. a full watering cycle ends with DIAG OK, the intent was saved before the relay went on, and
+#     pumpd is the only process that wrote the relay;
 #  2. a clean hub restart replays the history and does NOT water a second time;
-#  3. kill -9 mid-dose: the relay file is still ON after the crash; the restarted hub switches it
-#     OFF before anything else, and locks out with UNFINISHED_WATERING;
+#  3. kill -9 of the hub mid-dose: pumpd switches the relay OFF at once (the link dropped), and the
+#     restarted hub locks out with UNFINISHED_WATERING;
 #  4. one soil reading of exactly 0 is logged as SOIL_RAIL at once, and cleared by 5 good ones.
 set -eu
 BIN=${BIN:?BIN not set}
@@ -32,9 +33,16 @@ start_hub() {
     wait_until 20 '[ "$(grep -c "water: replayed" "$d/hub.err")" -gt "$before" ]' || fail "hub did not start"
 }
 
-# setup <name>: a fresh data dir with a hub, the real sampler and a fake Uno.
+start_pumpd() {
+    $RUNNER "$BIN/pumpd" --sim -d "$d" 2>>"$d/pumpd.err" &
+    pumpd_pid=$!; pids="$pids $pumpd_pid"
+    wait_until 10 '[ -S "$d/pumpd.sock" ]' || fail "pumpd did not start"
+}
+
+# setup <name>: a fresh data dir with pumpd, a hub, the real sampler and a fake Uno.
 setup() {
     d="$root/$1"; mkdir -p "$d"; : > "$d/hub.err"
+    start_pumpd
     start_hub
     mkfifo "$d/uno"
     exec 3<>"$d/uno"                     # hold the FIFO open so the sampler never sees EOF
@@ -67,7 +75,10 @@ rec() { od -An -v --endian=little -t "u$2" -j $((iseq * 32 + $1)) -N "$2" "$d/pl
     || fail "plant.plog record $iseq is not the WATER_INTENT (seq $(rec 4 4), sensor $(rec 2 1), flags $(rec 3 1))"
 intent_ns=$(rec 8 8)
 [ "$intent_ns" -lt "$on_ns" ] || fail "relay ON at $on_ns ns, not after the intent at $intent_ns ns"
-echo "1. full cycle: PASS ($(count WATER_INTENT) intent, DIAG OK, intent logged $(( (on_ns - intent_ns) / 1000 )) us before relay ON)"
+writers=$(awk '{ print $2 }' "$d/pump.sim.log" | sort -u | tr '\n' ' ')
+[ "$writers" = "$pumpd_pid " ] || fail "relay written by pids '$writers', want only pumpd $pumpd_pid"
+log | grep -q 'WATER_END ran=[0-9]*ms DOSE_DONE' || { log | grep WATER_END; fail "no WATER_END DOSE_DONE logged"; }
+echo "1. full cycle: PASS ($(count WATER_INTENT) intent, DIAG OK, intent logged $(( (on_ns - intent_ns) / 1000 )) us before relay ON, only pumpd wrote the relay, $(log | grep -o 'WATER_END ran=[0-9]*ms DOSE_DONE'))"
 
 # ---------------------------------------------------------------- 2. clean restart
 kill -TERM "$hub_pid"
@@ -89,22 +100,17 @@ setup crash
 wait_until 40 '[ "$(relay)" = 1 ]' || fail "relay never switched on"
 kill -9 "$hub_pid"
 set +e; { wait "$hub_pid"; } 2>/dev/null; set -e
-sleep 0.5
-[ "$(relay)" = 1 ] || fail "the simulated relay went off by itself after the crash (it must not)"
-lines_before=$(wc -l < "$d/pump.sim.log")
+# pumpd sees the link drop and switches OFF on its own, without waiting for the 5 s hub timeout.
+wait_until 1 '[ "$(relay)" = 0 ]' || fail "relay still ON 1 s after the hub was killed"
+last=$(tail -n 1 "$d/pump.sim.log")
+[ "$(echo "$last" | awk '{ print $2 " " $3 }')" = "$pumpd_pid OFF" ] || fail "last relay command '$last', want '$pumpd_pid OFF'"
+grep -q 'dropped: connection closed; relay OFF (run stopped' "$d/pumpd.err" || fail "pumpd did not log the drop mid-run"
 start_hub
-first_new=$(tail -n +"$((lines_before + 1))" "$d/pump.sim.log" | head -n 1)
-[ "$(echo "$first_new" | awk '{ print $2 " " $3 }')" = "$hub_pid OFF" ] \
-    || fail "first relay command after the restart was '$first_new', want '$hub_pid OFF'"
-[ "$(relay)" = 0 ] || fail "relay not OFF after the restart"
-# The OFF came before the store was even opened.
-awk '/relay OFF at startup/ { off = NR } /hub: log/ { if (NR > off && off) ok = 1 } END { exit !ok }' "$d/hub.err" \
-    || fail "relay OFF was not the first thing the restarted hub did"
 wait_until 10 '[ "$(count "LOCKOUT UNFINISHED_WATERING")" -eq 1 ]' || fail "no UNFINISHED_WATERING lockout"
 sleep 8
 [ "$(count WATER_INTENT)" -eq 1 ] || fail "watered again after the crash"
 [ "$(relay)" = 0 ]                || fail "relay came back on while locked out"
-echo "3. crash mid-dose: PASS (relay ON after kill -9, OFF first on restart by pid $hub_pid, LOCKOUT UNFINISHED_WATERING)"
+echo "3. crash mid-dose: PASS (relay OFF by pumpd $pumpd_pid when the link dropped, LOCKOUT UNFINISHED_WATERING after the restart)"
 
 "$BIN/plantctl" -d "$d" status | sed -n '1,4p'
 

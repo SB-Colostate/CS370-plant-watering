@@ -1,10 +1,11 @@
-/* Hub glue: hub + store <-> watering engine <-> pump control. See water.h for the interim
- * design (pump control inside the hub, SIMULATED relay). */
+/* Hub glue: hub + store <-> watering engine <-> pumpd. See water.h. */
 #include "hub/water.h"
 
 #include <stdio.h>
 #include <time.h>
+#include <unistd.h>
 
+#include "actuator/pump.h" /* enum pump_end, pump_end_name: the codes pumpd reports */
 #include "common/exitcodes.h"
 
 static uint64_t mono_ns(void)
@@ -25,6 +26,7 @@ static unsigned rec_kind(enum eng_event_kind k)
     case ENG_EV_PHASE: return REC_EV_PHASE;
     case ENG_EV_BLOCKS: return REC_EV_BLOCKS;
     case ENG_EV_ACK_SAVED: return REC_EV_ACK_SAVED;
+    case ENG_EV_WATER_END: return REC_EV_WATER_END; /* never emitted by the engine */
     case ENG_EV_NONE: break;
     }
     return 0;
@@ -42,12 +44,14 @@ static enum eng_event_kind eng_kind(const struct record *r)
     case REC_EV_PHASE: return ENG_EV_PHASE;
     case REC_EV_BLOCKS: return ENG_EV_BLOCKS;
     case REC_EV_ACK_SAVED: return ENG_EV_ACK_SAVED;
+    case REC_EV_WATER_END: return ENG_EV_WATER_END;
     default: return ENG_EV_NONE; /* samples, START, GAP...: only the time is used */
     }
 }
 
-/* pump control's reason -> the engine's: anything abnormal is an actuator failure. */
-static enum eng_stop eng_stop_of(enum pump_end why)
+/* pumpd's reason -> the engine's: anything abnormal (HUB_SILENT, REFUSED, SWITCH_FAILED,
+ * SHUTDOWN, unknown) is an actuator failure. */
+static enum eng_stop eng_stop_of(unsigned why)
 {
     switch (why) {
     case PUMP_END_DOSE_DONE: return ENG_STOP_DOSE_DONE;
@@ -57,22 +61,25 @@ static enum eng_stop eng_stop_of(enum pump_end why)
     }
 }
 
-static int from_pump(struct water *w, const struct pump_report *rep);
+static int append(struct water *w, unsigned kind, int32_t value, bool durable)
+{
+    struct record r = {
+        .sensor_id = SENSOR_SYSTEM,
+        .flags = REC_EVENT_FLAGS(kind),
+        .mono_ns = mono_ns(),
+        .wall_s = (int64_t)time(NULL),
+        .value = value,
+    };
+    return store_append(w->s, &r, durable ? STORE_DURABLE : 0);
+}
 
 /* Every engine output: save its events first (durable ones with fdatasync), and only then pass
- * its request to pump control. If a save fails, return the error WITHOUT acting on the request:
- * the hub exits, the pump stays as it was told last (and pump control's own rules apply). */
+ * its request to pumpd. If a save fails, return the error WITHOUT acting on the request: the hub
+ * exits, its link to pumpd drops, and pumpd stops the pump. */
 static int from_engine(struct water *w, const struct eng_out *out)
 {
     for (unsigned i = 0; i < out->n_events; i++) {
-        struct record r = {
-            .sensor_id = SENSOR_SYSTEM,
-            .flags = REC_EVENT_FLAGS(rec_kind(out->ev[i].kind)),
-            .mono_ns = mono_ns(),
-            .wall_s = (int64_t)time(NULL),
-            .value = out->ev[i].value,
-        };
-        int rc = store_append(w->s, &r, out->ev[i].durable ? STORE_DURABLE : 0);
+        int rc = append(w, rec_kind(out->ev[i].kind), out->ev[i].value, out->ev[i].durable);
         if (rc != 0) {
             fprintf(stderr, "water: could not save engine event kind %u: request not passed on\n",
                     rec_kind(out->ev[i].kind));
@@ -84,50 +91,68 @@ static int from_engine(struct water *w, const struct eng_out *out)
         fprintf(stderr, "water: ERROR engine dropped events (info=%u critical=%u)\n", out->dropped_info,
                 out->dropped_critical);
 
-    struct pump_report rep;
     if (out->request == ENG_REQ_START) {
-        pump_start(&w->pc, mono_ns(), out->dose_ms, &rep);
-        return from_pump(w, &rep);
+        if (pumplink_start(&w->link, mono_ns(), out->dose_ms) == 0)
+            return 0; /* STARTED or STOPPED (or the link dropping) will tell the engine */
+        /* Cannot happen: ENG_BLK_PUMP_UNAVAILABLE blocks a start while the link is down, and the
+         * engine never asks for a second run. Treat it as the actuator failing. */
+        fprintf(stderr, "water: START not sent to pumpd (link %s): actuator failure\n",
+                pumplink_up(&w->link) ? "up, run already open" : "down");
+        struct eng_out o2;
+        eng_on_watering_stopped(&w->e, mono_ns(), 0, ENG_STOP_ACT_FAIL, &o2);
+        return from_engine(w, &o2);
     }
-    if (out->request == ENG_REQ_STOP) {
-        pump_stop(&w->pc, mono_ns(), &rep);
-        return from_pump(w, &rep);
-    }
+    if (out->request == ENG_REQ_STOP)
+        pumplink_stop(&w->link, mono_ns());
     return 0;
 }
 
-static int from_pump(struct water *w, const struct pump_report *rep)
+/* One report from the pumpd link. */
+static int from_link(struct water *w, const struct pl_report *rep)
 {
     struct eng_out out;
-    if (rep->kind == PUMP_REP_STARTED) {
+    switch (rep->kind) {
+    case PL_UP:
+        if (rep->state == PUMP_FAULT)
+            fprintf(stderr, "water: pumpd reports its pump in FAULT (OFF not confirmed): no watering\n");
+        eng_set_pump_available(&w->e, rep->state != PUMP_FAULT);
+        return 0;
+    case PL_DOWN:
+        eng_set_pump_available(&w->e, false);
+        if (!rep->run_open)
+            return 0;
+        /* B2: we can't know whether pumpd switched OFF (it does on a drop) or died with the relay
+         * on. No WATER_END: the cap counts the dose (the time since STARTED is a lower bound). */
+        eng_on_watering_stopped(&w->e, mono_ns(), rep->ran_ms, ENG_STOP_ACT_FAIL, &out);
+        return from_engine(w, &out);
+    case PL_STARTED:
         eng_on_watering_started(&w->e, mono_ns(), &out);
         return from_engine(w, &out);
-    }
-    if (rep->kind == PUMP_REP_STOPPED) {
-        fprintf(stderr, "water: pump stopped (%s) after %u ms\n", pump_end_name(rep->why), rep->ran_ms);
+    case PL_STOPPED: {
+        if (rep->state == PUMP_FAULT)
+            eng_set_pump_available(&w->e, false);
+        /* What pumpd measured, on disk before the engine acts on it. If this save fails the hub
+         * exits with the intent still open: UNFINISHED_WATERING after a restart. */
+        int rc = append(w, REC_EV_WATER_END, ENG_WATER_END_VALUE(rep->ran_ms, rep->why), true);
+        if (rc != 0) {
+            fprintf(stderr, "water: WATER_END not saved: engine not told\n");
+            return rc;
+        }
+        w->water_ends++;
+        fprintf(stderr, "water: pumpd: run ended (%s) after %u ms%s\n", pump_end_name((enum pump_end)rep->why),
+                rep->ran_ms, rep->unexpected ? " (NOT requested)" : "");
         eng_on_watering_stopped(&w->e, mono_ns(), rep->ran_ms, eng_stop_of(rep->why), &out);
         return from_engine(w, &out);
     }
+    case PL_NONE:
+        break;
+    }
     return 0;
 }
 
-int water_pump_off(struct water *w, const char *dir)
+void water_init(struct water *w, const char *dir)
 {
-    if (pump_simfile_open(&w->relay, dir) < 0) {
-        fprintf(stderr, "water: simulated relay path under %s unusable\n", dir);
-        return EXIT_SYSERR;
-    }
-    struct pump_params pp;
-    pump_params_default(&pp);
-    struct pump_backend b = pump_simfile_backend(&w->relay);
-    if (pump_init(&w->pc, &pp, &b, mono_ns()) != 0) {
-        fprintf(stderr, "water: could not switch the pump OFF at startup: not running\n");
-        return EXIT_SYSERR;
-    }
-    w->pump_ready = true;
-    fprintf(stderr, "water: SIMULATED pump (%s), relay OFF at startup. Interim: pump control runs "
-                    "inside the hub; not for a real pump\n", w->relay.state_path);
-    return 0;
+    pumplink_init(&w->link, dir, (uint32_t)getpid());
 }
 
 int water_open(struct water *w, struct store *s, const char *dir, bool test_timings)
@@ -147,6 +172,7 @@ int water_open(struct water *w, struct store *s, const char *dir, bool test_timi
         fprintf(stderr, "water: engine params invalid: %s\n", eng_params_check(&p));
         return EXIT_USAGE;
     }
+    eng_set_pump_available(&w->e, false); /* until pumpd says WELCOME */
 
     /* Replay the WHOLE log, oldest first (docs/engine-hub-integration.md §2). */
     struct store_reader rd;
@@ -185,48 +211,49 @@ int water_on_sample(struct water *w, const struct record *r)
 
 int water_tick(struct water *w)
 {
-    uint64_t now = mono_ns();
+    struct pl_report rep;
+    while (pumplink_next(&w->link, mono_ns(), &rep) == 1) {
+        int rc = from_link(w, &rep);
+        if (rc != 0)
+            return rc;
+    }
     struct eng_out out;
-    eng_tick(&w->e, now, &out);
-    int rc = from_engine(w, &out);
-    if (rc != 0)
-        return rc;
-    /* Read the clock again: eng_tick may have just started the pump, and pump_start() stamped
-     * the run with a LATER mono_ns() than `now`. Passing the older `now` to pump control looks
-     * like time going backwards, which it treats as "forever" (CAP) by design. */
-    now = mono_ns();
-    struct pump_report rep;
-    pump_hub_alive(&w->pc, now, &rep);
-    if ((rc = from_pump(w, &rep)) != 0)
-        return rc;
-    pump_tick(&w->pc, now, &rep);
-    return from_pump(w, &rep);
+    eng_tick(&w->e, mono_ns(), &out);
+    return from_engine(w, &out);
+}
+
+int water_pump_fd(const struct water *w)
+{
+    return pumplink_fd(&w->link);
 }
 
 int water_wake_ms(const struct water *w)
 {
+    uint64_t now = mono_ns();
+    int link = pumplink_due_ms(&w->link, now);
     if (!w->engine_ready)
-        return -1;
+        return link;
     uint64_t dl = eng_next_deadline_ns(&w->e);
     if (dl == 0)
-        return -1;
-    uint64_t now = mono_ns();
+        return link;
     if (dl <= now)
         return 0; /* passed since the last tick: one immediate pass, then eng_tick moves it on */
     uint64_t ms = (dl - now + 999999u) / 1000000u; /* round UP: wake at or just after it */
-    return ms > 3600000u ? 3600000 : (int)ms;
+    int eng = ms > 3600000u ? 3600000 : (int)ms;
+    return link >= 0 && link < eng ? link : eng;
 }
 
 int water_close(struct water *w)
 {
-    if (!w->pump_ready)
+    uint32_t ran_ms;
+    bool open = pumplink_close(&w->link, mono_ns(), &ran_ms);
+    if (!open || !w->engine_ready || !w->s)
         return 0;
-    struct pump_report rep;
-    pump_shutdown(&w->pc, mono_ns(), &rep);
-    w->pump_ready = false;
-    if (w->engine_ready && w->s)
-        return from_pump(w, &rep); /* the engine logs how the watering ended, if one was running */
-    return 0;
+    /* A run was open: pumpd stops it as the link drops. As for any lost run, the engine records
+     * an actuator failure (an ACTUATOR lockout a person acknowledges), as before with SHUTDOWN. */
+    struct eng_out out;
+    eng_on_watering_stopped(&w->e, mono_ns(), ran_ms, ENG_STOP_ACT_FAIL, &out);
+    return from_engine(w, &out);
 }
 
 /* Saves out's events (from_engine) after checking that it holds the durable event `kind`.

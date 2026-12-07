@@ -61,6 +61,7 @@ static const char *block_text(uint32_t bit)
     case ENG_BLK_WARMUP: return "warming up after start";
     case ENG_BLK_RATE_LIMIT: return "watered less than the minimum interval ago";
     case ENG_BLK_DAILY_CAP: return "daily watering limit reached";
+    case ENG_BLK_PUMP_UNAVAILABLE: return "pump controller (pumpd) not connected";
     default: return "unknown block";
     }
 }

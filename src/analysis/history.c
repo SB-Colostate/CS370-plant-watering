@@ -40,6 +40,18 @@ void engi_history_add(struct eng *e, int64_t t_ns, uint32_t dose_ms)
     e->hist[e->n_hist++] = (struct eng_start){.t_ns = t_ns, .dose_ms = dose_ms};
 }
 
+void engi_history_ran(struct eng *e, int64_t t_ns, uint32_t ran_ms)
+{
+    if (ran_ms > e->p.pump_cap_ms)
+        ran_ms = e->p.pump_cap_ms;
+    for (unsigned i = e->n_hist; i-- > 0;)
+        if (e->hist[i].t_ns == t_ns) {
+            if (ran_ms > e->hist[i].dose_ms)
+                e->hist[i].dose_ms = ran_ms;
+            return;
+        }
+}
+
 bool engi_rate_limited(const struct eng *e)
 {
     for (unsigned i = 0; i < e->n_hist; i++)
@@ -142,6 +154,20 @@ void eng_restore_event(struct eng *e, enum eng_event_kind kind, int32_t value, u
             e->inconclusive_run = 0;
         }
         return;
+    case ENG_EV_WATER_END: {
+        /* How long the relay really ran. Only the open intent's count can grow: max(dose, ran).
+         * It closes nothing and clears nothing; with no open intent it is ignored. A runtime at or
+         * over the cap (or unreadable) counts as the full cap, like an unreadable dose. */
+        if (!e->r_open)
+            return;
+        uint32_t ran = ENG_WATER_END_RAN_MS(value);
+        if (ran >= e->p.pump_cap_ms)
+            ran = e->p.pump_cap_ms;
+        for (unsigned i = 0; i < e->n_pending; i++)
+            if (e->pending[i].c_ns == e->r_intent_c && ran > e->pending[i].dose_ms)
+                e->pending[i].dose_ms = ran;
+        return;
+    }
     case ENG_EV_NONE:
     case ENG_EV_PHASE:
     case ENG_EV_BLOCKS:
@@ -150,6 +176,7 @@ void eng_restore_event(struct eng *e, enum eng_event_kind kind, int32_t value, u
     if (e->r_open)
         restore_lock(e, ENG_LOCK_UNFINISHED_WATERING); /* the previous one never finished */
     e->r_open = true; /* closed by a later DIAG or LOCKOUT */
+    e->r_intent_c = c;
     uint32_t dose = (value <= 0 || (uint32_t)value >= e->p.pump_cap_ms)
                         ? e->p.pump_cap_ms /* unreadable: assume the worst */
                         : (uint32_t)value;
