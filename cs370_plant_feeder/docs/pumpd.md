@@ -4,8 +4,9 @@
 
 **Status:**
 - **Simulated relay only** (`--sim`: `DIR/pump.sim`).
-- The hub does not use pumpd yet. That's the next PR.
-- Nothing has been run on the Pi.
+- The hub uses pumpd (PR B): pumpd is the only process that writes the relay. See docs/engine-hub-integration.md §6a.
+- Tested on the Pi with the simulated relay: `make test`, and a hub frozen 3 s into the production 20 s dose (relay OFF 4957 ms later, HUB_SILENT).
+- **OUTSTANDING (hardware): if pumpd itself is killed or hangs, the relay keeps its last state.** Nothing in software can switch it off then. Only the supervisor (restarting pumpd, which switches OFF first) and a relay circuit that goes OFF when its GPIO is not driven cover it, and the second must be verified on the bench. Until the relay is shown to turn OFF when control is lost, the physical system is **not** safe for unattended operation.
 
 Items marked ⚑ need Jim's agreement.
 

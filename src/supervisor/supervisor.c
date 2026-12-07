@@ -12,7 +12,7 @@
  * THE SUPERVISOR NEVER TOUCHES THE PUMP OR ANY GPIO. pumpd is the only process that drives the
  * relay. If pumpd dies or hangs, the backstop is pumpd's own OFF at its next start plus a relay
  * wired to go OFF when its pin isn't driven (docs/pumpd.md, "Signals and exit codes"), not code
- * here. SIMULATED only; the hub still runs its own simulated pump until it switches to pumpd.
+ * here. SIMULATED only (pumpd's --sim relay); the hub talks to pumpd and never touches the relay.
  *
  * A child that exits is restarted after a backoff delay (src/supervisor/backoff.c): 1 s,
  * doubling to 60 s, back to 1 s after a child has run CFG_STABLE_UPTIME_MS. A child that stops

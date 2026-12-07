@@ -36,7 +36,8 @@ TESTS   = $(BIN)/test_smoke $(BIN)/test_record $(BIN)/test_store $(BIN)/test_par
           $(BIN)/test_pump $(BIN)/test_verify $(BIN)/test_recovery $(BIN)/test_pumpctl \
           $(BIN)/test_pump_engine $(BIN)/test_pumpmsg $(BIN)/test_water_ack \
           $(BIN)/test_backoff $(BIN)/test_sockready $(BIN)/test_heartbeat \
-          $(BIN)/test_procstat $(BIN)/test_deadline $(BIN)/test_pumplink $(BIN)/test_water_end
+          $(BIN)/test_procstat $(BIN)/test_deadline $(BIN)/test_pumplink $(BIN)/test_water_end \
+          $(BIN)/test_water_tick
 HELPERS = $(BIN)/mklog $(BIN)/mkevents $(BIN)/fakeuno $(BIN)/pumpcli $(BIN)/hubmsg $(BIN)/fakehub \
           $(BIN)/mkrecs $(BIN)/webpoke
 SCRIPTS = tests/it_plantctl.sh tests/it_pipeline.sh tests/it_plantctl_events.sh tests/it_engine.sh \
@@ -117,6 +118,7 @@ $(BIN)/test_heartbeat: $(OBJ)/tests/test_heartbeat.o $(OBJ)/src/common/heartbeat
 $(BIN)/test_water_ack: $(OBJ)/tests/test_water_ack.o $(HUBGLUE_OBJS) $(STORE_OBJS) $(COMMON_OBJS) $(ENGINE_OBJS)
 $(BIN)/test_pumplink: $(OBJ)/tests/test_pumplink.o $(OBJ)/src/hub/pumplink.o $(PUMPD_OBJS) $(OBJ)/src/actuator/pump.o
 $(BIN)/test_water_end: $(OBJ)/tests/test_water_end.o $(ENGINE_OBJS)
+$(BIN)/test_water_tick: $(OBJ)/tests/test_water_tick.o $(HUBGLUE_OBJS) $(STORE_OBJS) $(COMMON_OBJS) $(ENGINE_OBJS)
 
 test: all $(TESTS) $(HELPERS)
 	@for t in $(TESTS); do echo "== $(RUNNER) $$t"; $(RUNNER) $$t || exit 1; done
