@@ -52,6 +52,8 @@ The suggested supervisor setup:
 
 If Jim chooses a different mechanism (DESIGN mentions "heartbeat on socket"), only `heartbeat()` in pumpd.c changes.
 
+**Shared helper (Jim, first supervisor step):** `src/common/heartbeat.{h,c}` does the same job for every daemon: `hb_init(&hb, fd)` (fd -1 = off; sets `O_NONBLOCK`) and `hb_beat(&hb, now_ns, fmt, ...)`, at most one line per `CFG_HEARTBEAT_PERIOD_MS` (1000), skipping a beat when the pipe is full and turning off on any other write error. Daemons must ignore SIGPIPE (`hb_init` warns if they don't). Tested in `tests/test_heartbeat.c`. **pumpd, hub and sampler don't use it yet**: pumpd keeps its own `heartbeat()` for now, and switching it over is Sam's call.
+
 ## Hub <-> pumpd protocol (`src/pumpd/pumpmsg.h`, ⚑ to agree)
 - **Socket:** `AF_UNIX SOCK_SEQPACKET`, one 16-byte `struct pumpmsg` per packet.
 - **Every message is checked** for length, magic, version, type, direction and zero padding.

@@ -3,10 +3,13 @@
  * Recovery runs in store_open at startup; fsync follows the store's batch policy.
  * The watering engine and (for now, SIMULATED) pump control are attached through water.h. */
 #include <errno.h>
+#include <fcntl.h>
+#include <getopt.h>
 #include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -16,6 +19,7 @@
 
 #include "common/config.h"
 #include "common/exitcodes.h"
+#include "common/heartbeat.h"
 #include "common/msg.h"
 #include "common/paths.h"
 #include "hub/water.h"
@@ -23,6 +27,28 @@
 
 static volatile sig_atomic_t stop;
 static void on_signal(int sig) { (void)sig; stop = 1; }
+
+/* ms until the next heartbeat is due (rounded up), or -1 if heartbeats are off. */
+static int hb_due_ms(const struct hb *hb, uint64_t now)
+{
+    if (!hb_on(hb))
+        return -1;
+    if (!hb->beaten)
+        return 0;
+    uint64_t due = hb->last_ns + (uint64_t)CFG_HEARTBEAT_PERIOD_MS * 1000000u;
+    return now >= due ? 0 : (int)((due - now + 999999u) / 1000000u);
+}
+
+/* One status line (docs/pumpd.md "Heartbeat"): counters since start, and the engine's phase,
+ * or phase=none while the engine isn't running. */
+static void beat(struct hb *hb, uint64_t now, const struct water *w, const struct store *s,
+                 unsigned long received, unsigned long rejected)
+{
+    hb_beat(hb, now, "hub pid=%ld received=%lu rejected=%lu records=%u syncs=%llu max_sync_us=%llu phase=%s",
+            (long)getpid(), received, rejected, s->next_seq, (unsigned long long)s->syncs,
+            (unsigned long long)s->max_sync_us,
+            w->engine_ready ? eng_phase_name(eng_phase(&w->e)) : "none");
+}
 
 static uint64_t mono_ns(void)
 {
@@ -130,12 +156,28 @@ static int handle_ack(struct water *w, const struct plant_msg *m, struct msghdr 
 int main(int argc, char **argv)
 {
     char dir[PATH_MAX] = "", sock_path[PATH_MAX];
-    int opt, test_timings = 0;
-    while ((opt = getopt(argc, argv, "d:t")) != -1) {
+    int opt, test_timings = 0, hb_fd = -1;
+    /* --heartbeat-fd N: the same flag as pumpd's, so the supervisor treats every child alike. */
+    static const struct option longopts[] = {{"heartbeat-fd", required_argument, NULL, 'H'},
+                                             {NULL, 0, NULL, 0}};
+    while ((opt = getopt_long(argc, argv, "d:t", longopts, NULL)) != -1) {
         switch (opt) {
         case 'd': snprintf(dir, sizeof dir, "%s", optarg); break;
         case 't': test_timings = 1; break; /* short engine timings, for tests only */
-        default: fprintf(stderr, "usage: hub [-d datadir] [-t]\n"); return EXIT_USAGE;
+        case 'H': {
+            char *end;
+            errno = 0;
+            long v = strtol(optarg, &end, 10);
+            if (errno || end == optarg || *end || v < 3 || v > INT_MAX || fcntl((int)v, F_GETFD) < 0) {
+                fprintf(stderr, "hub: --heartbeat-fd must be an open fd >= 3\n");
+                return EXIT_USAGE;
+            }
+            hb_fd = (int)v;
+            break;
+        }
+        default:
+            fprintf(stderr, "usage: hub [-d datadir] [-t] [--heartbeat-fd N]\n");
+            return EXIT_USAGE;
         }
     }
     if (!dir[0] && default_data_dir(dir, sizeof dir) < 0) {
@@ -148,6 +190,14 @@ int main(int argc, char **argv)
     struct sigaction sa = {.sa_handler = on_signal};
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
+    /* A heartbeat write to a pipe whose reader is gone must fail with EPIPE, not kill the hub. */
+    struct sigaction ign = {.sa_handler = SIG_IGN};
+    sigaction(SIGPIPE, &ign, NULL);
+    struct hb hb; /* nothing is written until the main loop: see "FIRST heartbeat" below */
+    if (hb_init(&hb, hb_fd) < 0) {
+        fprintf(stderr, "hub: --heartbeat-fd %d: not usable\n", hb_fd);
+        return EXIT_USAGE;
+    }
 
     struct water w = {0};
     int rc = water_pump_off(&w, dir); /* first: a crashed hub may have left the pump on */
@@ -182,8 +232,16 @@ int main(int argc, char **argv)
     unsigned long received = 0, rejected = 0, acks = 0, ack_rejected = 0;
     rc = EXIT_OK;
     while (!stop && rc == EXIT_OK) {
+        /* The FIRST heartbeat means "ready": it is only written here, after store_open, the log
+         * replay (water_open) and the bind of hub.sock, and before the first poll, so it isn't
+         * held back by datagrams that queued while the log was replayed. A supervisor can use
+         * "no first heartbeat yet" as "still starting" (a long replay on the Pi 3). */
+        beat(&hb, mono_ns(), &w, &s, received, rejected);
         int due = store_sync_due_ms(&s);
         int timeout = (due < 0 || due > 1000) ? 1000 : due;
+        int hb_due = hb_due_ms(&hb, mono_ns());
+        if (hb_due >= 0 && hb_due < timeout)
+            timeout = hb_due; /* so a beat is never a whole loop late */
         struct pollfd pfd = {.fd = sock, .events = POLLIN};
         int pr = poll(&pfd, 1, timeout);
         if (pr < 0 && errno != EINTR) {

@@ -37,7 +37,29 @@ from the store's sync stamps, or from an instrumented run.
 ## 2. Resource footprint
 
 _TODO (Pi):_ CPU % and RSS for each process at steady state and over the whole soak, plotted from
-the soak heartbeats. The heartbeat log comes with the supervisor, which isn't built yet.
+the soak log. No numbers yet: nothing has run on the Pi.
+
+**Where each soak number comes from.** The supervisor appends to `DIR/plant.log` (one key=value
+line per record; `src/supervisor/supervisor.c`): a `kind=status` line per process every minute,
+and a line for each start, exit, HUNG kill and restart. Every line starts
+`t=<wall time> mono_ms=<monotonic ms>`. Use `mono_ms` for intervals: `t` is only right once NTP
+has set the clock (no RTC on the Pi 3). A child's heartbeat line is copied as is after `hb=`.
+
+| Soak number | Field(s) in `plant.log` |
+|---|---|
+| Which code ran, with real timings | the `kind=start` line: `rev=` (the commit built), `test_timings=0` (a run with `1` used `-t` and doesn't count), `backend=sim` |
+| RSS per process, and its trend over 48 h | `rss_kb` in `kind=status name=<process>` (pumpd, hub, sampler, supervisor) |
+| CPU % per process | Δ`cpu_ms` / Δ`mono_ms` × 100 between two status lines with the **same pid** (a restart starts a new counter) |
+| Total CPU % | the sum over the four processes |
+| Restarts, and why | `kind=exit` (`how=exited:N` or `signal:N`, `hung=`), `kind=restart`; `restarts=` in status lines |
+| Hangs | `kind=hung` lines; `silent_ms`, and the process's last heartbeat after `hb=` |
+| Time to the hub's first heartbeat (replaces the UNMEASURED `CFG_HEARTBEAT_STARTUP_MS`) | not measured by `plant.log` (status lines are a minute apart): time it on the Pi with the steps in the soak runbook |
+| Storage (mechanism D) | hub `hb=`: `records`, `syncs`, `max_sync_us` |
+| Sensor link | sampler `hb=`: `frames_ok`, `bad_frames`, `send_drops`, `since_valid_ms` |
+| Pump control (SIMULATED) | pumpd `hb=`: `state`, `hub`, `runs`, `rejected`, `drops`, `drops_while_on` |
+| Supervisor downtime | a gap in `mono_ms` between status rounds, or a second `kind=start` line |
+
+Targets (DESIGN §6 #7): flat RSS (no growth trend) and total CPU < 10 % on the Pi 3.
 
 **[SIM]** For scale only: an idle `hub` with no sampler held `VmRSS` at 1408 kB, sampled at 0, 10,
 20 and 30 s (Dec 4). No growth shows over 30 s. A real check needs 48 h.

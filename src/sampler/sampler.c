@@ -2,10 +2,12 @@
  * Exits EXIT_DEVICE on EOF/EIO (unplug) or when no valid frame arrives in time. */
 #include <errno.h>
 #include <fcntl.h>
+#include <getopt.h>
 #include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -15,6 +17,7 @@
 
 #include "common/config.h"
 #include "common/exitcodes.h"
+#include "common/heartbeat.h"
 #include "common/msg.h"
 #include "common/paths.h"
 #include "sampler/parse.h"
@@ -56,7 +59,7 @@ struct sampler {
     int print_only;
     uint32_t seq;
     uint32_t pid;
-    unsigned long sent, send_drops, bad_frames;
+    unsigned long frames_ok, sent, send_drops, bad_frames;
 };
 
 static void emit(struct sampler *sp, uint8_t sensor, uint8_t flags, int32_t value, uint64_t t)
@@ -96,9 +99,30 @@ static void handle_line(struct sampler *sp, const char *line, size_t len, uint64
     emit(sp, SENSOR_LEVEL, r.no_echo ? MSG_F_NO_ECHO : 0, r.no_echo ? 0 : r.dist_mm, t);
 }
 
+/* One status line (docs/pumpd.md "Heartbeat"). since_valid_ms counts from the last valid frame,
+ * or from opening the port while there hasn't been one (frames_ok=0). */
+static void beat(struct hb *hb, uint64_t now, const struct sampler *sp, uint64_t last_valid)
+{
+    hb_beat(hb, now, "sampler pid=%u frames_ok=%lu bad_frames=%lu sent=%lu send_drops=%lu since_valid_ms=%llu",
+            sp->pid, sp->frames_ok, sp->bad_frames, sp->sent, sp->send_drops,
+            (unsigned long long)((now - last_valid) / 1000000u));
+}
+
+/* ms until the next heartbeat is due (rounded up), or -1 if heartbeats are off. */
+static int hb_due_ms(const struct hb *hb, uint64_t now)
+{
+    if (!hb_on(hb))
+        return -1;
+    if (!hb->beaten)
+        return 0;
+    uint64_t due = hb->last_ns + (uint64_t)CFG_HEARTBEAT_PERIOD_MS * 1000000u;
+    return now >= due ? 0 : (int)((due - now + 999999u) / 1000000u);
+}
+
 static void usage(void)
 {
-    fprintf(stderr, "usage: sampler [-D device] [-d datadir] [-p]   (-p: print readings, don't send)\n");
+    fprintf(stderr, "usage: sampler [-D device] [-d datadir] [-p] [--heartbeat-fd N]   (-p: print "
+                    "readings, don't send)\n");
 }
 
 int main(int argc, char **argv)
@@ -106,12 +130,26 @@ int main(int argc, char **argv)
     const char *dev = CFG_SERIAL_DEV;
     char dir[PATH_MAX] = "";
     struct sampler sp = {.sock = -1, .pid = (uint32_t)getpid()};
-    int opt;
-    while ((opt = getopt(argc, argv, "D:d:p")) != -1) {
+    int opt, hb_fd = -1;
+    /* --heartbeat-fd N: the same flag as pumpd's and the hub's. */
+    static const struct option longopts[] = {{"heartbeat-fd", required_argument, NULL, 'H'},
+                                             {NULL, 0, NULL, 0}};
+    while ((opt = getopt_long(argc, argv, "D:d:p", longopts, NULL)) != -1) {
         switch (opt) {
         case 'D': dev = optarg; break;
         case 'd': snprintf(dir, sizeof dir, "%s", optarg); break;
         case 'p': sp.print_only = 1; break;
+        case 'H': {
+            char *end;
+            errno = 0;
+            long v = strtol(optarg, &end, 10);
+            if (errno || end == optarg || *end || v < 3 || v > INT_MAX || fcntl((int)v, F_GETFD) < 0) {
+                fprintf(stderr, "sampler: --heartbeat-fd must be an open fd >= 3\n");
+                return EXIT_USAGE;
+            }
+            hb_fd = (int)v;
+            break;
+        }
         default: usage(); return EXIT_USAGE;
         }
     }
@@ -123,6 +161,14 @@ int main(int argc, char **argv)
     struct sigaction sa = {.sa_handler = on_signal}; /* no SA_RESTART: poll returns EINTR */
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
+    /* A heartbeat write to a pipe whose reader is gone must fail with EPIPE, not kill us. */
+    struct sigaction ign = {.sa_handler = SIG_IGN};
+    sigaction(SIGPIPE, &ign, NULL);
+    struct hb hb;
+    if (hb_init(&hb, hb_fd) < 0) {
+        fprintf(stderr, "sampler: --heartbeat-fd %d: not usable\n", hb_fd);
+        return EXIT_USAGE;
+    }
 
     if (!sp.print_only) {
         sp.hub.sun_family = AF_UNIX;
@@ -157,8 +203,16 @@ int main(int argc, char **argv)
     int rc = EXIT_OK;
 
     while (!stop) {
+        /* Beat on every pass, and wake up for the next beat even if no byte arrives: the Uno
+         * takes ~2 s to boot after the port is opened, and a stalled Uno sends nothing until
+         * the frame timeout. A quiet port must still look alive to the supervisor. */
+        uint64_t now = mono_ns();
+        beat(&hb, now, &sp, last_valid);
+        int timeout = 1000, hb_due = hb_due_ms(&hb, now);
+        if (hb_due >= 0 && hb_due < timeout)
+            timeout = hb_due;
         struct pollfd pfd = {.fd = fd, .events = POLLIN};
-        int pr = poll(&pfd, 1, 1000);
+        int pr = poll(&pfd, 1, timeout);
         if (pr < 0 && errno != EINTR) {
             perror("sampler: poll");
             rc = EXIT_SYSERR;
@@ -195,6 +249,7 @@ int main(int argc, char **argv)
                     unsigned long bad_before = sp.bad_frames;
                     handle_line(&sp, line, len, t);
                     if (sp.bad_frames == bad_before) {
+                        sp.frames_ok++;
                         last_valid = t;
                         timeout_ns = (uint64_t)CFG_FRAME_TIMEOUT_MS * 1000000u;
                     }

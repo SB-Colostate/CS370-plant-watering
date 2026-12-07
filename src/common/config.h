@@ -22,12 +22,51 @@
 #define CFG_SYNC_MAX_AGE_MS  10000
 
 /* Supervisor (mechanism E). DESIGN §2: backoff 1 s -> 60 s. UNMEASURED. */
+#define CFG_HEARTBEAT_PERIOD_MS  1000   /* each daemon writes one status line this often */
 #define CFG_HEARTBEAT_TIMEOUT_MS 5000
+/* Until a child's FIRST heartbeat (the hub's first one means its log replay is done), the
+ * supervisor waits this long instead. 30 s: the container replays 400k records (about 2.5 days
+ * of samples) in 0.13 s; a guess of 20x slower on the Pi 3 plus ~10 MB read from SD is about
+ * 3 s, so this leaves 10x. UNMEASURED: replace with the time measured on the Pi. */
+#define CFG_HEARTBEAT_STARTUP_MS 30000
 #define CFG_BACKOFF_MIN_MS       1000
 #define CFG_BACKOFF_MAX_MS       60000
 #define CFG_STABLE_UPTIME_MS     60000  /* backoff resets after this much uptime */
-#define CFG_STATUS_PERIOD_MS     60000  /* heartbeat line with RSS to plant.log */
+#define CFG_STATUS_PERIOD_MS     60000  /* soak log: one status line per process this often */
+#define CFG_STATUS_LOG_FILE      "plant.log" /* the soak log, in the data dir (text, key=value) */
 #define CFG_STOP_GRACE_MS        3000   /* SIGTERM -> SIGKILL */
+/* Start order (docs/pumpd.md): the hub starts once pumpd.sock is listening, the sampler once
+ * hub.sock is bound. While waiting, the supervisor checks every CFG_START_POLL_MS; after
+ * CFG_START_WAIT_MS it logs that the socket isn't ready and keeps waiting. UNMEASURED. */
+#define CFG_START_POLL_MS        50
+#define CFG_START_WAIT_MS        10000
+/* TEST ONLY: `supervisor -t` uses these instead, so restart tests run in seconds. Never for a
+ * real run. */
+#define CFG_TEST_BACKOFF_MIN_MS   100
+#define CFG_TEST_BACKOFF_MAX_MS   1000
+#define CFG_TEST_STABLE_UPTIME_MS 3000
+#define CFG_TEST_START_WAIT_MS    1000
+/* 2x the 1 s heartbeat period, so normal jitter never kills a child in a test; the startup value
+ * leaves room for a stand-in that first beats after 3 s (tests/it_supervisor.sh). */
+#define CFG_TEST_HEARTBEAT_TIMEOUT_MS 2000
+#define CFG_TEST_HEARTBEAT_STARTUP_MS 4000
+#define CFG_TEST_STATUS_PERIOD_MS     1000 /* soak log status lines, so a test sees several */
+
+/* plantweb: the read-only status page on the LAN (docs/plantweb.md). */
+#define CFG_WEB_PORT 8370
+#define CFG_WEB_REFRESH_S 5     /* the page reloads itself this often (a meta tag, no scripts) */
+#define CFG_WEB_STALE_MS  10000 /* a sensor reading older than this shows grey and blocks "OK" */
+/* A client must send its request AND read the whole reply within this, or it is dropped, so a
+ * slow or idle client can't tie up a slot. The page is small and on the LAN. UNMEASURED. */
+#define CFG_WEB_CLIENT_TIMEOUT_MS 3000
+#define CFG_WEB_REQ_MAX           2048 /* request bytes (line + headers); more: dropped */
+#define CFG_WEB_MAX_CLIENTS       16   /* at once; more wait in the listen backlog */
+/* Log records read per pass of the loop. A long log (48 h is ~300k records) is caught up over
+ * several passes, so the loop keeps serving and beating meanwhile. UNMEASURED on the Pi. */
+#define CFG_WEB_READ_CHUNK        20000
+/* Process rows come from the end of the soak log (plant.log): this many bytes, about 10 min of
+ * status rounds. */
+#define CFG_WEB_PROC_TAIL_BYTES   16384
 
 /* Pump safety (CLAUDE.md hard constraint): no single pump run may exceed 10 minutes. Enforced by
  * the pump-control layer and the supervisor; the engine only refuses to ask for more.

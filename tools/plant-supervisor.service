@@ -1,0 +1,44 @@
+# plant-supervisor.service: runs the plant supervisor (pumpd, hub, sampler, plantweb) at boot, as a systemd
+# USER service: it runs as you, with no root except the one-time `loginctl enable-linger`.
+# Nothing in the repo installs it; cs370_plant_feeder/docs/soak.md has the steps:
+#   mkdir -p ~/.config/systemd/user
+#   cp tools/plant-supervisor.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now plant-supervisor
+#   sudo loginctl enable-linger "$USER"
+# SIMULATED pump only (--sim). Comments sit on their own lines: systemd has no end-of-line comments.
+
+[Unit]
+# What `systemctl --user status plant-supervisor` shows.
+Description=CS370 plant supervisor (pumpd, hub, sampler, plantweb; SIMULATED pump)
+# Never stop restarting it: no limit on how often it may be started.
+StartLimitIntervalSec=0
+# Deliberately no After=/Wants= on any network target: the product must keep working with the
+# network unplugged (CLAUDE.md), so nothing here waits for one.
+
+[Service]
+# The supervisor runs in the foreground and never forks.
+Type=simple
+# THE ONE LINE TO CHANGE if the repo is not at ~/CS370-plant-watering on the Pi. %h is your home
+# directory. --sim: pumpd's SIMULATED relay, the only backend so far. -d: the data dir (plant.plog,
+# plant.log, the sockets); the supervisor creates it if it is missing.
+ExecStart=%h/CS370-plant-watering/build/bin/supervisor --sim -d %h/plant-data
+# Start the supervisor again whenever it exits, whatever the exit code...
+Restart=always
+# ...5 s later, so a supervisor that can't start doesn't spin.
+RestartSec=5
+# On stop, SIGTERM goes to the supervisor ONLY. It stops its own children (pumpd switches the
+# relay OFF), SIGKILLs any still running after CFG_STOP_GRACE_MS (3 s) and exits 0. Whatever is
+# still in the unit after TimeoutStopSec is SIGKILLed by systemd.
+KillMode=mixed
+KillSignal=SIGTERM
+# CFG_STOP_GRACE_MS (3 s) plus room for a slow Pi 3.
+TimeoutStopSec=6
+# Its stderr ("<time> [name] line" for every process) goes to the journal:
+#   journalctl --user -u plant-supervisor
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+# Started by your user manager, which linger starts at boot without a login.
+WantedBy=default.target
