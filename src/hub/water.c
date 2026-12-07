@@ -203,6 +203,20 @@ int water_tick(struct water *w)
     return from_pump(w, &rep);
 }
 
+int water_wake_ms(const struct water *w)
+{
+    if (!w->engine_ready)
+        return -1;
+    uint64_t dl = eng_next_deadline_ns(&w->e);
+    if (dl == 0)
+        return -1;
+    uint64_t now = mono_ns();
+    if (dl <= now)
+        return 0; /* passed since the last tick: one immediate pass, then eng_tick moves it on */
+    uint64_t ms = (dl - now + 999999u) / 1000000u; /* round UP: wake at or just after it */
+    return ms > 3600000u ? 3600000 : (int)ms;
+}
+
 int water_close(struct water *w)
 {
     if (!w->pump_ready)

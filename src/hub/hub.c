@@ -230,6 +230,7 @@ int main(int argc, char **argv)
 
     uint32_t cur_pid = 0, expect_seq = 0;
     unsigned long received = 0, rejected = 0, acks = 0, ack_rejected = 0;
+    unsigned long passes = 0; /* loop passes: shows on exit that the loop never spun */
     rc = EXIT_OK;
     while (!stop && rc == EXIT_OK) {
         /* The FIRST heartbeat means "ready": it is only written here, after store_open, the log
@@ -242,6 +243,12 @@ int main(int argc, char **argv)
         int hb_due = hb_due_ms(&hb, mono_ns());
         if (hb_due >= 0 && hb_due < timeout)
             timeout = hb_due; /* so a beat is never a whole loop late */
+        /* Wake at the engine's next deadline (a sensor going stale, a timeout), not up to 1 s
+         * after it. Each deadline is later than the engine's time, so this cannot busy-loop. */
+        int wake = water_wake_ms(&w);
+        if (wake >= 0 && wake < timeout)
+            timeout = wake;
+        passes++;
         struct pollfd pfd = {.fd = sock, .events = POLLIN};
         int pr = poll(&pfd, 1, timeout);
         if (pr < 0 && errno != EINTR) {
@@ -318,8 +325,8 @@ int main(int argc, char **argv)
     close(sock);
     unlink(sock_path);
     fprintf(stderr, "hub: exit %d (received=%lu rejected=%lu acks=%lu acks_rejected=%lu syncs=%llu "
-                    "max_sync_us=%llu)\n",
+                    "max_sync_us=%llu passes=%lu)\n",
             rc ? rc : crc, received, rejected, acks, ack_rejected, (unsigned long long)s.syncs,
-            (unsigned long long)s.max_sync_us);
+            (unsigned long long)s.max_sync_us, passes);
     return rc ? rc : crc;
 }

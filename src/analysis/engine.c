@@ -547,6 +547,72 @@ void eng_tick(struct eng *e, uint64_t now_ns, struct eng_out *out)
     eng_enforce_output(e, out);
 }
 
+/* ---------------------------------------------------------------- next deadline */
+
+/* Keeps the earliest t that is still in the future. */
+static void consider(uint64_t *best, uint64_t now, uint64_t t)
+{
+    if (t > now && (*best == 0 || t < *best))
+        *best = t;
+}
+
+/* t_ns + ms for a history time that may be negative (a start from before this boot). 0 if the
+ * result is not after this boot's time 0: such a deadline is already past. */
+static uint64_t hist_deadline(int64_t t_ns, uint64_t ms)
+{
+    int64_t d = t_ns + (int64_t)(ms * MS);
+    return d > 0 ? (uint64_t)d : 0;
+}
+
+/* Every deadline mirrors one comparison in update_blocks(), decide() or history.c. Where the rule
+ * is "elapsed > limit" the deadline is limit + 1 ns; where it is "elapsed >= limit", the limit. */
+uint64_t eng_next_deadline_ns(const struct eng *e)
+{
+    if (!e->params_ok)
+        return 0;
+    uint64_t now = e->now_ns, best = 0;
+    uint64_t stale_ns = (uint64_t)e->p.stale_ms * MS;
+
+    /* Sensors: fresh while now - newest <= stale_ns (update_blocks). */
+    if (soil_filter_ready(&e->soil))
+        consider(&best, now, e->soil.newest_ns + stale_ns + 1);
+    if (level_filter_ready(&e->level))
+        consider(&best, now, e->level.newest_ns + stale_ns + 1);
+    if (!e->warm_done && e->warm_started)
+        consider(&best, now, e->warm_start_ns + (uint64_t)e->p.warmup_ms * MS);
+
+    /* Limits: rate limited while age < min_interval; a start counts for 24 h; overflow cap. */
+    for (unsigned i = 0; i < e->n_hist; i++) {
+        consider(&best, now, hist_deadline(e->hist[i].t_ns, e->p.min_interval_ms));
+        consider(&best, now, hist_deadline(e->hist[i].t_ns, ENG_DAY_MS));
+    }
+    consider(&best, now, e->capped_until_ns);
+
+    switch (e->phase) {
+    case ENG_DRY_DWELL: /* eng_needs_water: elapsed >= dry_dwell_ms */
+        consider(&best, now, e->dry_since_ns + (uint64_t)e->p.dry_dwell_ms * MS);
+        break;
+    case ENG_START_REQUESTED: /* watch_start: elapsed > start_confirm_ms */
+        consider(&best, now, e->requested_ns + (uint64_t)e->p.start_confirm_ms * MS + 1);
+        break;
+    case ENG_WATERING: /* watch_watering */
+        consider(&best, now, e->started_ns + (uint64_t)e->p.pump_cap_ms * MS);
+        consider(&best, now, e->started_ns + ((uint64_t)e->p.dose_ms + e->p.stop_grace_ms) * MS + 1);
+        if (e->stop_requested)
+            consider(&best, now, e->stop_requested_ns + (uint64_t)e->p.stop_grace_ms * MS + 1);
+        break;
+    case ENG_VERIFYING: /* engi_watch_verify: elapsed >= verify_window_ms */
+        consider(&best, now, e->verify_start_ns + (uint64_t)e->p.verify_window_ms * MS);
+        break;
+    case ENG_IDLE:
+    case ENG_LOCKOUT:
+        break;
+    }
+    return best;
+}
+
+/* ---------------------------------------------------------------- inputs (pump control) */
+
 void eng_on_watering_started(struct eng *e, uint64_t now_ns, struct eng_out *out)
 {
     engi_out_reset(out);
