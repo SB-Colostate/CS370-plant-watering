@@ -5,6 +5,12 @@
 #   tools/soak.sh install          install and enable the user unit, enable linger (asks for sudo)
 #   tools/soak.sh practice         guided practice run with the real unit (asks you to unplug the Uno)
 #   tools/soak.sh practice-after-reboot   after the reboot that ends practice: did it come back?
+#   tools/soak.sh start            T0: move old data aside, start the unit, print the schedule
+#   tools/soak.sh check            read-only check-in (every 12 h)
+#   tools/soak.sh fault-unplug     the planned fault at T0+20h: unplug the Uno ...
+#   tools/soak.sh fault-replug     ... and plug it back in 10 min later
+#   tools/soak.sh note "text"      timestamped note in ~/soak-notes.txt
+#   tools/soak.sh end [--force]    after 48 h: save the page, stop the unit, tools/soak_collect.sh
 #
 # NOT RUN ON THE PI YET: written and checked in a Linux container only (soak.md says what was
 # tested where). The pump stays SIMULATED (--sim) for the whole soak.
@@ -23,6 +29,8 @@ unit_src="$repo/tools/plant-supervisor.service"
 unit_dir="$HOME/.config/systemd/user"
 unit_dst="$unit_dir/$unit.service"
 port=8370 # CFG_WEB_PORT
+t0file="$HOME/soak-T0.txt"   # written by start
+notes="$HOME/soak-notes.txt" # appended to by start, check, fault-*, note, end
 dev=$(sed -n 's/^#define CFG_SERIAL_DEV *"\([^"]*\)".*/\1/p' "$repo/src/common/config.h")
 
 die() { echo "soak.sh: $*" >&2; exit 1; }
@@ -33,6 +41,12 @@ usage: $0 COMMAND
   install                install and enable the user unit, enable linger (asks for sudo)
   practice               guided practice run with the real unit on ~/plant-data
   practice-after-reboot  after practice's reboot: check the unit came back, then stop it
+  start                  T0: move old data aside, start the unit, check it, print the schedule
+  check                  read-only check-in; appends a summary line to ~/soak-notes.txt
+  fault-unplug           the planned fault: unplug the Uno (at T0+20h), record and show it
+  fault-replug           ... plug it back in 10 min later, wait for the recovery, show it
+  note "text"            append a timestamped note to ~/soak-notes.txt
+  end [--force]          after 48 h (--force: earlier): save the page, stop, collect
 EOF
     exit 1
 }
@@ -481,6 +495,237 @@ practice_after_reboot() {
     [ "$nfail" -eq 0 ]
 }
 
+# ---------------------------------------------------------------------------------------------
+# The soak itself (soak.md §6): start, check, fault-unplug, fault-replug, note, end. Everything
+# they record goes to ~/soak-T0.txt and ~/soak-notes.txt, which soak_collect.sh copies.
+
+t0_epoch() { sed -n 's/^t0_epoch=\([0-9][0-9]*\)$/\1/p' "$t0file" 2>/dev/null | head -n 1; }
+hm() { printf '%dh%02dm' $(($1 / 3600)) $(($1 % 3600 / 60)); }  # seconds -> 12h05m
+at() { date -d "@$1" '+%a %b %d %H:%M'; }                         # epoch -> clock time (GNU date)
+since_t0() {
+    t=$(t0_epoch)
+    if [ -n "$t" ]; then hm $(($(date +%s) - t)); else echo '?'; fi
+}
+addnote() { echo "$(stamp) $*" >>"$notes"; }
+count() { if [ -f "$log" ]; then grep -c " kind=$1 " "$log" || true; else echo 0; fi; }
+
+schedule() {
+    t=$1
+    echo "== schedule (T0 = $(at "$t"))"
+    printf '  %-17s %s\n' \
+        "$(at $((t + 12 * 3600)))" "T0+12h  check-in:      tools/soak.sh check" \
+        "$(at $((t + 20 * 3600)))" "T0+20h  fault:         tools/soak.sh fault-unplug" \
+        "$(at $((t + 20 * 3600 + 600)))" "T0+20h10 fault ends:    tools/soak.sh fault-replug" \
+        "$(at $((t + 24 * 3600)))" "T0+24h  check-in:      tools/soak.sh check" \
+        "$(at $((t + 36 * 3600)))" "T0+36h  check-in:      tools/soak.sh check" \
+        "$(at $((t + 48 * 3600)))" "T0+48h  end:           tools/soak.sh end"
+    echo "  Anything else you notice: tools/soak.sh note \"text\"."
+    echo "  No make, make test, git pull or preflight until the end (soak.md)."
+}
+
+start_soak() {
+    if systemctl --user is-active --quiet "$unit" 2>/dev/null; then
+        echo "soak.sh: $unit is already active. It stays enabled after practice, so a reboot" >&2
+        echo "starts it on $data. Stop it first:" >&2
+        echo "    systemctl --user stop $unit" >&2
+        echo "then run tools/soak.sh start again: it moves the data that run wrote in $data aside" >&2
+        echo "(to ~/plant-data-before-soak-<timestamp>) with everything else there." >&2
+        exit 1
+    fi
+    echo "== preflight"
+    preflight || die "preflight has FAIL lines: fix them first (nothing was moved or started)"
+    nfail=0
+    nwarn=0
+    npass=0
+
+    ts=$(date +%Y%m%d-%H%M%S)
+    if [ -e "$data" ] && [ -n "$(ls -A "$data" 2>/dev/null)" ]; then
+        aside="$HOME/plant-data-before-soak-$ts"
+        [ ! -e "$aside" ] || die "$aside exists already; try again in a second"
+        mv "$data" "$aside"
+        echo "moved $data to $aside"
+    fi
+    for f in "$t0file" "$notes"; do
+        if [ -e "$f" ]; then
+            mv "$f" "${f%.txt}-before-soak-$ts.txt"
+            echo "moved $f to ${f%.txt}-before-soak-$ts.txt"
+        fi
+    done
+
+    t0=$(date +%s)
+    {
+        echo "t0_epoch=$t0"
+        echo "T0: $(date -d "@$t0")"
+        echo
+        echo '$ git log -1'
+        git -C "$repo" log -1
+        echo
+        echo '$ git status --short   (empty = no local changes)'
+        git -C "$repo" status --short
+        echo
+        echo '$ df -h ~'
+        df -h "$HOME"
+        echo
+        echo '$ uname -a'
+        uname -a
+    } >"$t0file"
+    echo "wrote $t0file"
+    tstart=$(stamp)
+    echo "$tstart systemctl --user start $unit"
+    systemctl --user start "$unit"
+    addnote "start: T0, $unit started (rev $(git -C "$repo" rev-parse --short HEAD))"
+    echo "waiting 75 s for the first status round ..."
+    sleep 75
+    check_started 0 "$tstart"
+    { echo; schedule "$t0"; } | tee -a "$t0file"
+    echo
+    if [ "$nfail" -eq 0 ]; then
+        addnote "start: checks passed ($npass PASS, $nwarn warn)"
+        echo "start: $npass PASS, $nwarn warn. The soak is running: T0 = $(at "$t0")."
+    else
+        addnote "start: $nfail FAIL after the start ($npass PASS, $nwarn warn)"
+        echo "start: $nfail FAIL. The unit is still running: see soak.md §8 before deciding to stop it."
+    fi
+    [ "$nfail" -eq 0 ]
+}
+
+check_soak() {
+    [ -f "$t0file" ] || echo "warn  no $t0file: was the soak started with tools/soak.sh start?"
+    act=$(systemctl --user is-active "$unit" 2>/dev/null || true)
+    echo "unit:      ${act:-?}"
+    echo "since T0:  $(since_t0)"
+    echo "---- last 5 lines of $log"
+    tail -n 5 "$log" 2>/dev/null || echo "(no $log)"
+    h=$(count hung)
+    e=$(count exit)
+    r=$(count restart)
+    s=$(count start)
+    echo "---- kind=hung $h, exit $e, restart $r (start lines: $s)"
+    code=$(page_code)
+    echo "page:      localhost:$port/ -> ${code:-nothing}"
+    echo "---- plantctl status"
+    ps=$("$bin/plantctl" -d "$data" status 2>&1 || true)
+    printf '%s\n' "$ps"
+    bl=$(printf '%s\n' "$ps" | sed -n 's/^blocks: *//p' | sed 's/ (seq .*//')
+    lo=$(printf '%s\n' "$ps" | sed -n 's/^lockout: *//p')
+    line="check: since_T0=$(since_t0) unit=${act:-?} hung=$h exit=$e restart=$r start=$s page=${code:-none} blocks=[$bl] lockout=[$lo]"
+    addnote "$line"
+    echo "----"
+    echo "appended to $notes: $line"
+    [ "$act" = active ]
+}
+
+fault_unplug() {
+    [ -f "$t0file" ] || echo "warn  no $t0file: was the soak started with tools/soak.sh start?"
+    echo "since T0: $(since_t0) (the plan: about 20h00m)"
+    ask "UNPLUG the Uno's USB cable from the Pi now."
+    m=$(nlines)
+    t=$(date +%s)
+    addnote "FAULT unplug: Uno USB unplugged; since_T0=$(since_t0) epoch=$t mark=$m"
+    echo "$(stamp) recorded in $notes; waiting 20 s ..."
+    sleep 20
+    since "$m" | grep -E 'kind=(exit|restart) name=sampler' | indent
+    bl=$(blocks_line)
+    echo "$bl" | indent
+    case $bl in
+    *SOIL_STALE*LEVEL_STALE*) stale=1 ;;
+    *) stale=0 ;;
+    esac
+    if sampler_exited_3 "$m" && [ "$stale" = 1 ]; then
+        msg="as expected: sampler exited 3, hub blocks SOIL_STALE and LEVEL_STALE"
+    else
+        msg="NOT as expected (sampler exit 3 seen: $(sampler_exited_3 "$m" && echo yes || echo no); both stale blocks: $([ "$stale" = 1 ] && echo yes || echo no))"
+    fi
+    addnote "FAULT unplug after 20 s: $msg"
+    echo "$msg"
+    echo "Plug it back in 10 minutes after the unplug, at $(date -d "@$((t + 600))" +%H:%M), with: tools/soak.sh fault-replug"
+}
+
+fault_replug() {
+    um=$(sed -n 's/.* FAULT unplug: .* mark=\([0-9][0-9]*\)$/\1/p' "$notes" 2>/dev/null | tail -n 1)
+    ue=$(sed -n 's/.* FAULT unplug: .* epoch=\([0-9][0-9]*\) .*/\1/p' "$notes" 2>/dev/null | tail -n 1)
+    if [ -n "$ue" ]; then
+        echo "unplugged $(hm $(($(date +%s) - ue))) ago (the plan: 10 min)"
+    else
+        echo "warn  no 'FAULT unplug' line in $notes (was tools/soak.sh fault-unplug run?)"
+    fi
+    ask "PLUG the Uno back in."
+    m=$(nlines)
+    t=$(date +%s)
+    out=${ue:+$(hm $((t - ue)))}
+    addnote "FAULT replug: Uno plugged back in; out for ${out:-?} epoch=$t mark=$m"
+    echo "$(stamp) recorded in $notes; waiting up to 75 s for a sampler restart and the stale blocks to clear ..."
+    rc=0
+    if wait_until 75 back_after_replug "$m"; then
+        msg="recovered: sampler restarted and the stale blocks cleared $(($(date +%s) - t)) s after the replug"
+    else
+        msg="NOT recovered within 75 s of the replug (sampler restart and stale blocks cleared: see the lines above it)"
+        rc=1
+    fi
+    echo "---- sampler exit/restart lines since the unplug"
+    since "${um:-$m}" | grep -E 'kind=(exit|restart) name=sampler' | indent
+    blocks_line | indent
+    addnote "FAULT replug: $msg"
+    echo "$msg"
+    return "$rc"
+}
+
+note() {
+    if [ $# -eq 0 ] || [ -z "$*" ]; then usage; fi
+    addnote "note: $*"
+    echo "appended to $notes"
+}
+
+end_soak() {
+    force=0
+    case ${1:-} in
+    --force) force=1 ;;
+    "") ;;
+    *) usage ;;
+    esac
+    t0=$(t0_epoch)
+    [ -n "$t0" ] || die "no t0_epoch= in $t0file: was the soak started with tools/soak.sh start?"
+    el=$(($(date +%s) - t0))
+    if [ "$el" -lt $((48 * 3600)) ]; then
+        [ "$force" = 1 ] || die "only $(hm "$el") since T0; the soak is 48h00m (ends $(at $((t0 + 48 * 3600)))). --force ends it early, and then it is not a 48 h soak: say so."
+        echo "--force: ending after $(hm "$el"), before 48 h"
+    fi
+    nfail=0
+    nwarn=0
+    npass=0
+    addnote "end: since_T0=$(hm "$el")$([ "$force" = 1 ] && [ "$el" -lt $((48 * 3600)) ] && echo ' (--force: before 48 h)')"
+
+    page="$HOME/plant-page.html"
+    if [ -e "$page" ]; then
+        mv "$page" "$page.before-$(date +%Y%m%d-%H%M%S)"
+        echo "moved the earlier $page aside"
+    fi
+    html=$(curl -s -m 5 "http://localhost:$port/" 2>/dev/null || true)
+    if [ -n "$html" ]; then
+        printf '%s\n' "$html" >"$page"
+        pass "saved the status page to $page"
+    else
+        fail "could not save the status page (curl localhost:$port/ got nothing); soak_collect.sh will say so"
+    fi
+
+    [ "$(systemctl --user is-active "$unit" 2>/dev/null || true)" = active ] ||
+        warn "$unit was not active before the stop"
+    t=$(stamp)
+    echo "$t systemctl --user stop $unit"
+    systemctl --user stop "$unit"
+    sleep 2
+    check_stop "$t" "stop"
+    addnote "end: unit stopped ($npass PASS, $nfail FAIL, $nwarn warn before collecting)"
+
+    echo "== tools/soak_collect.sh"
+    "$repo/tools/soak_collect.sh" || fail "tools/soak_collect.sh failed (see above)"
+    echo
+    echo "end: $npass PASS, $nfail FAIL, $nwarn warn"
+    echo "The unit is still enabled. If the Pi shouldn't run it at the next boot:"
+    echo "    systemctl --user disable $unit"
+    [ "$nfail" -eq 0 ]
+}
+
 [ $# -ge 1 ] || usage
 cmd=$1
 shift
@@ -489,5 +734,11 @@ preflight) [ $# -eq 0 ] || usage; preflight ;;
 install) [ $# -eq 0 ] || usage; install_unit ;;
 practice) [ $# -eq 0 ] || usage; practice ;;
 practice-after-reboot) [ $# -eq 0 ] || usage; practice_after_reboot ;;
+start) [ $# -eq 0 ] || usage; start_soak ;;
+check) [ $# -eq 0 ] || usage; check_soak ;;
+fault-unplug) [ $# -eq 0 ] || usage; fault_unplug ;;
+fault-replug) [ $# -eq 0 ] || usage; fault_replug ;;
+note) note "$@" ;;
+end) [ $# -le 1 ] || usage; end_soak "$@" ;;
 *) usage ;;
 esac
