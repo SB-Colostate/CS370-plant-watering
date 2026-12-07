@@ -28,7 +28,7 @@ A soil moisture probe says whether the plant needs water; an ultrasonic reservoi
 * If the controller or actuator process dies or hangs, the actuator output must end up OFF. Water must never be left running because a process crashed.
 * Hardware failures and system call failures must have explicit error handling where applicable.
 * When the software cannot establish that watering is safe, the pump and valve should default to OFF.
-* Pump runs are hard-capped at 10 minutes (controller timer, with the supervisor as an independent backstop). Never remove or raise the cap without both partners agreeing; tests may lower it but must say so.
+* Pump runs are hard-capped at 10 minutes (`CFG_PUMP_CAP_MS`): pump control in `pumpd` enforces it and also switches the pump OFF after `CFG_PUMP_HUB_TIMEOUT_MS` without a message from the hub; the supervisor does not track the cap (it never touches the relay). Never remove or raise the cap without both partners agreeing; tests may lower it but must say so.
 * Never invent measurements, passing tests, hardware behavior, transcripts, commits, or completed features.
 
 ## Architecture (as built)
