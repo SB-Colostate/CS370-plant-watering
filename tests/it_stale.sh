@@ -29,6 +29,9 @@ stale_after() {
 cpu_ticks() { awk '{print $14 + $15}' "/proc/$1/stat"; }
 
 d="$root/stale"; mkdir -p "$d"; : > "$d/hub.err"
+$RUNNER "$BIN/pumpd" --sim -d "$d" 2>>"$d/pumpd.err" &   # else PUMP_UNAVAILABLE (0x100) stays set
+pids="$pids $!"
+wait_until 10 '[ -S "$d/pumpd.sock" ]' || fail "pumpd did not start"
 $RUNNER "$BIN/hub" -d "$d" -t 2>>"$d/hub.err" &
 hub_pid=$!; pids="$pids $hub_pid"
 wait_until 20 'grep -q "water: replayed" "$d/hub.err"' || fail "hub did not start"

@@ -17,10 +17,10 @@ changed since M2), `PROBLEM.md`, `docs/engine-hub-integration.md`, `docs/pumpd.m
 
 | Works now (tested on x86_64 with the simulated pump; `make test` passes) | Waiting on integration (Jim's areas, or both of us) |
 |---|---|
-| Uno → `sampler` → `hub` → `plant.plog` pipeline. This part also ran on the Pi at M3 (Oct 29). | **Supervisor**: restarts, heartbeat log, the independent backstop for the pump cap. Not built. |
+| Uno → `sampler` → `hub` → `plant.plog` pipeline. This part also ran on the Pi at M3 (Oct 29). | **Supervisor** (built in M5, simulated): restarts, heartbeat watchdog, soak log. Still to validate on the Pi with the real Uno (Jim). |
 | Store: CRC records, torn-tail recovery, batched and durable syncs | **GPIO relay backend** for pump control. Only the simulated relay (`pump.sim`) exists. |
-| Watering engine: blocks, dry dwell, verification with both sensors, lockouts, restart replay | **Hub → `pumpd`**: `pumpd` works as its own process in tests, but the hub still runs pump control in-process. |
-| Pump control: 10-minute cap and hub-silence cutoff, in-process and in `pumpd` | The 48 h soak, power-pull trials and everything else on the Pi (both of us) |
+| Watering engine: blocks, dry dwell, verification with both sensors, lockouts, restart replay | **Fail-OFF relay**: if `pumpd` is killed or hangs, the relay keeps its last state. Not safe unattended until a relay that goes OFF when control is lost is verified on hardware. |
+| Pump control in `pumpd`, its own process: 10-minute cap, hub-silence cutoff; the hub talks to it over a socket and never touches the relay | The 48 h soak, power-pull trials and everything else on the Pi (both of us) |
 | `plantctl status` / `tail`; `ack` in open PRs #9 and #10 | Calibrating every `UNMEASURED` threshold on the real pot and tank (both of us) |
 
 The engine, `pumpd` and `plantctl` have **not** run on the Pi yet.
@@ -86,8 +86,11 @@ build/bin/plantctl ack <REASON>
 It waits for the hub to save the acknowledgement and exits 0, or says why not (no lockout, a
 different lockout, hub not running, no confirmation). `plantctl ack` is in PR #10, not merged yet.
 
-Stop with `kill %1` (SIGTERM): the hub switches the pump OFF before exiting. If the hub is killed
-hard, the next hub switches the pump OFF first, before anything else.
+The hub needs `pumpd` to water: start `build/bin/pumpd --sim -d DIR` first (the supervisor does this
+for you). Without it the engine is blocked with `PUMP_UNAVAILABLE`. pumpd switches the pump OFF when
+it starts, when the hub's connection drops (hub stopped or killed), and after 5 s without a message
+from the hub (hub hung). If pumpd itself is killed or hangs the relay keeps its last state: only the
+supervisor and a fail-OFF relay circuit cover that (outstanding, hardware).
 
 ## Layout
 

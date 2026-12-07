@@ -1,5 +1,5 @@
-/* water_ack(): the hub-side acknowledgement path, through the real store, engine and
- * (SIMULATED) pump glue. A lockout is cleared only after BOTH the ACK and its ACK_SAVED were
+/* water_ack(): the hub-side acknowledgement path, through the real store, engine and hub glue
+ * (no pumpd: the link stays down, which the ack path does not need). A lockout is cleared only after BOTH the ACK and its ACK_SAVED were
  * saved durably, and replay after a restart clears it only for that adjacent pair.
  * Save failures are injected without touching the store code:
  *   - write() fails: RLIMIT_FSIZE (as test_store does);
@@ -42,13 +42,13 @@ static void make_locked_log(const char *dir, enum eng_lock why)
     CHECK(store_close(&s) == 0);
 }
 
-/* Starts a "hub" on dir the way hub.c does: pump OFF, store_open, water_open (replay). */
+/* Starts a "hub" on dir the way hub.c does: water_init, store_open, water_open (replay). */
 static void hub_start(struct hub *h)
 {
     memset(&h->s, 0, sizeof h->s);
     memset(&h->w, 0, sizeof h->w);
     struct store_recovery rec;
-    CHECK(water_pump_off(&h->w, h->dir) == 0);
+    water_init(&h->w, h->dir);
     CHECK(store_open(&h->s, h->dir, &rec) == 0);
     CHECK(water_open(&h->w, &h->s, h->dir, false) == 0);
 }

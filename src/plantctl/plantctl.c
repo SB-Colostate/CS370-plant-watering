@@ -10,6 +10,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include "actuator/pump.h"    /* pump_end_name, for WATER_END */
 #include "analysis/engine.h" /* names of the watering engine's codes, for display only */
 #include "common/config.h"
 #include "common/exitcodes.h"
@@ -43,6 +44,7 @@ static const char *event_name(unsigned kind)
     case REC_EV_PHASE: return "PHASE";
     case REC_EV_BLOCKS: return "BLOCKS";
     case REC_EV_ACK_SAVED: return "ACK_SAVED";
+    case REC_EV_WATER_END: return "WATER_END";
     default: return "EVENT?";
     }
 }
@@ -73,6 +75,10 @@ static void fmt_value(const struct record *r, char *out, size_t n)
         case REC_EV_ACK_SAVED: snprintf(out, n, "%s %s", event_name(kind), eng_lock_name((enum eng_lock)r->value)); break;
         case REC_EV_PHASE: snprintf(out, n, "%s %s", event_name(kind), eng_phase_name((enum eng_phase)r->value)); break;
         case REC_EV_BLOCKS: snprintf(out, n, "%s 0x%02x", event_name(kind), (unsigned)r->value); break;
+        case REC_EV_WATER_END:
+            snprintf(out, n, "%s ran=%ums %s", event_name(kind), ENG_WATER_END_RAN_MS(r->value),
+                     pump_end_name((enum pump_end)ENG_WATER_END_WHY(r->value)));
+            break;
         default: snprintf(out, n, "%s", event_name(kind)); break;
         }
     } else if (r->sensor_id == SENSOR_LEVEL) {
@@ -148,6 +154,7 @@ static enum eng_event_kind eng_kind_of(const struct record *r)
     case REC_EV_PHASE: return ENG_EV_PHASE;
     case REC_EV_BLOCKS: return ENG_EV_BLOCKS;
     case REC_EV_ACK_SAVED: return ENG_EV_ACK_SAVED;
+    case REC_EV_WATER_END: return ENG_EV_WATER_END;
     default: return ENG_EV_NONE;
     }
 }
@@ -189,8 +196,9 @@ static int engine_status(const struct store_reader *rd, int hub_running)
         return 0;
     }
 
-    struct record phase = {0}, blocks = {0}, diag = {0}, intent = {0}, result = {0}, lock = {0};
+    struct record phase = {0}, blocks = {0}, diag = {0}, intent = {0}, result = {0}, lock = {0}, end = {0};
     int have_phase = 0, have_blocks = 0, have_diag = 0, have_intent = 0, have_result = 0, have_lock = 0;
+    int have_end = 0;
     for (uint32_t i = 0; i < rd->count; i++) {
         struct record r;
         int rc = store_reader_get(rd, i, &r);
@@ -206,7 +214,11 @@ static int engine_status(const struct store_reader *rd, int hub_running)
         case REC_EV_START: have_phase = have_blocks = 0; break;
         case REC_EV_PHASE: phase = r, have_phase = 1; break;
         case REC_EV_BLOCKS: blocks = r, have_blocks = 1; break;
-        case REC_EV_WATER_INTENT: intent = r, have_intent = 1, have_result = 0; break;
+        case REC_EV_WATER_INTENT: intent = r, have_intent = 1, have_result = 0, have_end = 0; break;
+        case REC_EV_WATER_END:
+            if (have_intent && !have_result && !have_end)
+                end = r, have_end = 1; /* the runtime pumpd measured for that intent */
+            break;
         case REC_EV_DIAG:
             diag = r, have_diag = 1;
             if (have_intent && !have_result)
@@ -276,6 +288,9 @@ static int engine_status(const struct store_reader *rd, int hub_running)
     if (have_intent) {
         printf("dose %d ms ", intent.value);
         print_at(&intent);
+        if (have_end)
+            printf(", ran %u ms (%s)", ENG_WATER_END_RAN_MS(end.value),
+                   pump_end_name((enum pump_end)ENG_WATER_END_WHY(end.value)));
         if (!have_result)
             printf(", no result yet");
         else if (REC_EVENT_KIND(result.flags) == REC_EV_DIAG)

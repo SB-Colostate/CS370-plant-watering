@@ -1,7 +1,8 @@
 /* hub: receives sampler datagrams and appends them to the log (mechanism D), and lockout
  * acknowledgements (MSG_ACK) from plantctl, accepted only from the hub's own uid.
  * Recovery runs in store_open at startup; fsync follows the store's batch policy.
- * The watering engine and (for now, SIMULATED) pump control are attached through water.h. */
+ * The watering engine is attached through water.h, and through it pumpd, the separate process that
+ * alone switches the relay: the hub never opens the relay itself. */
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
@@ -199,14 +200,13 @@ int main(int argc, char **argv)
         return EXIT_USAGE;
     }
 
+    /* No relay here: pumpd switches it OFF when it starts, and again whenever a hub's link drops. */
     struct water w = {0};
-    int rc = water_pump_off(&w, dir); /* first: a crashed hub may have left the pump on */
-    if (rc != 0)
-        return rc;
+    water_init(&w, dir);
 
     struct store s = {0};
     struct store_recovery rec;
-    rc = store_open(&s, dir, &rec);
+    int rc = store_open(&s, dir, &rec);
     if (rc != 0) {
         water_close(&w);
         return rc;
@@ -244,13 +244,17 @@ int main(int argc, char **argv)
         if (hb_due >= 0 && hb_due < timeout)
             timeout = hb_due; /* so a beat is never a whole loop late */
         /* Wake at the engine's next deadline (a sensor going stale, a timeout), not up to 1 s
-         * after it. Each deadline is later than the engine's time, so this cannot busy-loop. */
+         * after it, and when the pumpd link has something due (ALIVE every 500 ms, reconnect).
+         * Each engine deadline is later than the engine's time, and each link deadline later than
+         * the link's last action, so this cannot busy-loop. */
         int wake = water_wake_ms(&w);
         if (wake >= 0 && wake < timeout)
             timeout = wake;
         passes++;
-        struct pollfd pfd = {.fd = sock, .events = POLLIN};
-        int pr = poll(&pfd, 1, timeout);
+        /* pumpd's messages are read by water_tick(); polling its socket only wakes us for them. */
+        int pump_fd = water_pump_fd(&w);
+        struct pollfd pfd[2] = {{.fd = sock, .events = POLLIN}, {.fd = pump_fd, .events = POLLIN}};
+        int pr = poll(pfd, pump_fd >= 0 ? 2 : 1, timeout);
         if (pr < 0 && errno != EINTR) {
             perror("hub: poll");
             rc = EXIT_SYSERR;

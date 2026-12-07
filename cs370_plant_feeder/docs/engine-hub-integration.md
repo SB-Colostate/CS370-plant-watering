@@ -12,22 +12,23 @@ Everything below runs on a PC, with a **simulated** relay and a fake Uno. Nothin
 | What | Where | Tested by |
 |---|---|---|
 | Record kinds 5–10 (§1), named by `plantctl tail` | `record.h`, `plantctl.c` (aa66ea8) | `it_plantctl_events.sh` |
-| Hub startup order (§2): pump OFF, `store_open`, replay of the whole log, restore | `hub.c` + `hub/water.c` (bd96e69) | `it_engine.sh` |
+| Hub startup order (§2): `store_open`, replay of the whole log, restore (the hub has no relay: pumpd switches OFF at its own start) | `hub.c` + `hub/water.c` | `it_engine.sh` |
 | Output handling (§3): events saved before the request goes on | `hub/water.c` | `it_engine.sh` scenario 1 (intent logged before relay ON) |
 | Main loop (§4): samples and ticks into the engine, pump reports back | `hub.c` + `hub/water.c` | `it_engine.sh` |
 | Full simulated cycle ending in `DIAG OK` | real sampler, hub, store | `it_engine.sh` scenario 1 |
 | Clean hub restart: history restored, no second watering | | scenario 2 |
-| `kill -9` mid-dose: restarted hub switches the relay OFF first, locks out (`UNFINISHED_WATERING`) | | scenario 3 |
+| `kill -9` of the hub mid-dose: pumpd switches the relay OFF at once (link dropped); restarted hub locks out (`UNFINISHED_WATERING`) | | scenario 3 |
+| Hub talks to pumpd (§6a): pumpd missing, hub frozen mid-dose, pumpd killed mid-dose | `hub/pumplink.c`, `hub/water.c` | `it_hub_pumpd.sh`, `test_pumplink`, `test_water_tick` |
 
-**Known gap, must be closed before a real pump is connected.** Pump control currently runs *inside*
-the hub (interim, marked in `water.h` and on stderr). In scenario 3 the simulated relay **stayed ON
-from the moment the hub was killed until the next hub started.** With a real pump that would keep
-water running for as long as the hub is down. Fix: pump control in its own process, under a
-supervisor (§6, §6a), plus a relay circuit that is OFF when the Pi's output is not driven (to check
-on the bench).
+Pump control runs in **pumpd**, its own process; the hub never opens the relay (§6a). Before that,
+with pump control inside the hub, `kill -9` of the hub left the simulated relay ON until the next
+hub started; now pumpd switches it OFF when the hub's connection drops, and after
+`CFG_PUMP_HUB_TIMEOUT_MS` (5 s) if the hub hangs (Pi, production 20 s dose: OFF 4957 ms after the hub
+was frozen).
+
+**OUTSTANDING (hardware): if pumpd itself is killed or hangs, the relay keeps its last state.** Nothing in software can switch it off then. Only the supervisor (restarting pumpd, which switches OFF first) and a relay circuit that goes OFF when its GPIO is not driven cover it, and the second must be verified on the bench. Until the relay is shown to turn OFF when control is lost, the physical system is **not** safe for unattended operation.
 
 **Not done yet:**
-- Pump control as its own process; the supervisor (mechanism E is incomplete without it).
 - Clearing a lockout on the Pi: `plantctl ack` → `MSG_ACK` → `water_ack()` is built and tested on
   a PC (§5), not yet run on the Pi.
 - GPIO relay backend (needs the pump and the Pi).
@@ -204,11 +205,23 @@ any engine header. The hub glue maps its reports onto the engine:
 | `STOPPED`, `CAP` | `... ENG_STOP_CAP` |
 | `STOPPED`, `HUB_SILENT` / `SHUTDOWN` / `SWITCH_FAILED` / `REFUSED` | `... ENG_STOP_ACT_FAIL` |
 
-The hub calls `pump_hub_alive()` on every loop pass and passes engine requests to
-`pump_start()` / `pump_stop()`. **The hub-silence cutoff only helps against a hung hub if pump
-control runs in its own process** (its own `pump_tick()` loop under the supervisor) and talks to the
-hub over a socket; inside the hub process it would hang with it. Recommended: its own process.
-`tests/test_pump_engine.c` shows the wiring end to end (with a stand-in for the hub glue).
+**As built (PR B):** pump control runs in pumpd (docs/pumpd.md); the hub's side is
+`src/hub/pumplink.c`, used by `hub/water.c`:
+- The hub connects to `DIR/pumpd.sock` (HELLO, WELCOME), sends `ALIVE` every 500 ms, and passes engine
+  requests on as `START` / `STOP`. `STARTED` / `STOPPED` are matched to the open run by seq and map as
+  in the table above. Anything else is logged and ignored.
+- While pumpd is not connected (not started yet, restarting, or its pump in FAULT), the engine has
+  the non-safety block `ENG_BLK_PUMP_UNAVAILABLE` (0x100): no new watering. The hub retries every second.
+- If the link drops while a run is open, the engine gets `ENG_STOP_ACT_FAIL`: an `ACTUATOR` lockout,
+  because nobody can say whether pumpd switched OFF or died with the relay ON.
+- When pumpd reports a run ended, the hub logs `WATER_END` durably (record kind 12: value = ran ms in
+  the low 24 bits, pump_end reason in the top 8) before telling the engine. Each watering counts
+  `max(dose, ran)` against the daily cap, live and on replay. WATER_END never closes a WATER_INTENT
+  and never clears a lockout, so a missing or corrupt one cannot free capacity or clear a fault (a
+  missing one counts the dose; an unreadable runtime counts the full cap).
+- The hub-silence cutoff works against a hung hub because pumpd has its own 100 ms loop.
+
+**OUTSTANDING (hardware): if pumpd itself is killed or hangs, the relay keeps its last state.** Nothing in software can switch it off then. Only the supervisor (restarting pumpd, which switches OFF first) and a relay circuit that goes OFF when its GPIO is not driven cover it, and the second must be verified on the bench. Until the relay is shown to turn OFF when control is lost, the physical system is **not** safe for unattended operation.
 
 ## 7. Smaller items
 

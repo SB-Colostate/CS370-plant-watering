@@ -36,12 +36,14 @@ TESTS   = $(BIN)/test_smoke $(BIN)/test_record $(BIN)/test_store $(BIN)/test_par
           $(BIN)/test_pump $(BIN)/test_verify $(BIN)/test_recovery $(BIN)/test_pumpctl \
           $(BIN)/test_pump_engine $(BIN)/test_pumpmsg $(BIN)/test_water_ack \
           $(BIN)/test_backoff $(BIN)/test_sockready $(BIN)/test_heartbeat \
-          $(BIN)/test_procstat $(BIN)/test_water_tick $(BIN)/test_deadline
+          $(BIN)/test_procstat $(BIN)/test_deadline $(BIN)/test_pumplink $(BIN)/test_water_end \
+          $(BIN)/test_water_tick
 HELPERS = $(BIN)/mklog $(BIN)/mkevents $(BIN)/fakeuno $(BIN)/pumpcli $(BIN)/hubmsg $(BIN)/fakehub \
           $(BIN)/mkrecs $(BIN)/webpoke
 SCRIPTS = tests/it_plantctl.sh tests/it_pipeline.sh tests/it_plantctl_events.sh tests/it_engine.sh \
           tests/it_pumpd.sh tests/it_plantctl_ack.sh tests/it_supervisor.sh \
-          tests/it_hub_heartbeat.sh tests/it_sampler_heartbeat.sh tests/it_plantweb.sh tests/it_stale.sh
+          tests/it_hub_heartbeat.sh tests/it_sampler_heartbeat.sh tests/it_plantweb.sh tests/it_stale.sh \
+          tests/it_hub_pumpd.sh
 
 .PHONY: all test asan clean eval
 
@@ -82,12 +84,13 @@ $(BIN)/mkrecs:      $(OBJ)/tests/mkrecs.o $(STORE_OBJS)
 $(BIN)/webpoke:     $(OBJ)/tests/webpoke.o
 $(BIN)/hubmsg:      $(OBJ)/tests/hubmsg.o
 $(BIN)/fakehub:     $(OBJ)/tests/fakehub.o $(STORE_OBJS)
-$(BIN)/plantctl:    $(OBJ)/src/plantctl/plantctl.o $(STORE_OBJS) $(COMMON_OBJS) $(ENGINE_OBJS)
+$(BIN)/plantctl:    $(OBJ)/src/plantctl/plantctl.o $(OBJ)/src/actuator/pump.o $(STORE_OBJS) $(COMMON_OBJS) $(ENGINE_OBJS)
 $(BIN)/sampler:     $(OBJ)/src/sampler/sampler.o $(OBJ)/src/sampler/parse.o \
                     $(OBJ)/src/common/heartbeat.o $(COMMON_OBJS)
-$(BIN)/hub:         $(OBJ)/src/hub/hub.o $(OBJ)/src/hub/water.o $(OBJ)/src/actuator/pump_simfile.o \
-                    $(OBJ)/src/common/heartbeat.o \
-                    $(STORE_OBJS) $(COMMON_OBJS) $(ENGINE_OBJS) $(PUMP_OBJS)
+# The hub's glue to the engine and to pumpd. No relay backend: pumpd is the only relay writer.
+HUBGLUE_OBJS = $(OBJ)/src/hub/water.o $(OBJ)/src/hub/pumplink.o $(PUMPD_OBJS) $(OBJ)/src/actuator/pump.o
+$(BIN)/hub:         $(OBJ)/src/hub/hub.o $(HUBGLUE_OBJS) $(OBJ)/src/common/heartbeat.o \
+                    $(STORE_OBJS) $(COMMON_OBJS) $(ENGINE_OBJS)
 $(BIN)/test_parse:  $(OBJ)/tests/test_parse.o $(OBJ)/src/sampler/parse.o
 $(BIN)/test_engine: $(OBJ)/tests/test_engine.o $(ENGINE_OBJS)
 $(BIN)/test_filters: $(OBJ)/tests/test_filters.o $(FILTER_OBJS)
@@ -112,11 +115,10 @@ $(BIN)/test_backoff: $(OBJ)/tests/test_backoff.o $(OBJ)/src/supervisor/backoff.o
 $(BIN)/test_sockready: $(OBJ)/tests/test_sockready.o $(OBJ)/src/supervisor/sockready.o
 $(BIN)/test_procstat: $(OBJ)/tests/test_procstat.o $(OBJ)/src/supervisor/procstat.o
 $(BIN)/test_heartbeat: $(OBJ)/tests/test_heartbeat.o $(OBJ)/src/common/heartbeat.o
-$(BIN)/test_water_ack: $(OBJ)/tests/test_water_ack.o $(OBJ)/src/hub/water.o $(OBJ)/src/actuator/pump_simfile.o \
-                    $(STORE_OBJS) $(COMMON_OBJS) $(ENGINE_OBJS) $(PUMP_OBJS)
-
-$(BIN)/test_water_tick: $(OBJ)/tests/test_water_tick.o $(OBJ)/src/hub/water.o $(OBJ)/src/actuator/pump_simfile.o \
-                    $(STORE_OBJS) $(COMMON_OBJS) $(ENGINE_OBJS) $(PUMP_OBJS)
+$(BIN)/test_water_ack: $(OBJ)/tests/test_water_ack.o $(HUBGLUE_OBJS) $(STORE_OBJS) $(COMMON_OBJS) $(ENGINE_OBJS)
+$(BIN)/test_pumplink: $(OBJ)/tests/test_pumplink.o $(OBJ)/src/hub/pumplink.o $(PUMPD_OBJS) $(OBJ)/src/actuator/pump.o
+$(BIN)/test_water_end: $(OBJ)/tests/test_water_end.o $(ENGINE_OBJS)
+$(BIN)/test_water_tick: $(OBJ)/tests/test_water_tick.o $(HUBGLUE_OBJS) $(STORE_OBJS) $(COMMON_OBJS) $(ENGINE_OBJS)
 
 test: all $(TESTS) $(HELPERS)
 	@for t in $(TESTS); do echo "== $(RUNNER) $$t"; $(RUNNER) $$t || exit 1; done

@@ -133,7 +133,9 @@ that counts, and the SD card could look very different.
 
 **[SIM]** From the fault table: with pump control inside the hub, a hub crash left the relay ON
 until the next start (`it_engine` #3). With pump control in `pumpd`, a hung hub was cut off after
-about 5 s, and a killed hub after about 0.5 s (`it_pumpd` #4, #5).
+about 5 s, and a killed hub after about 0.5 s (`it_pumpd` #4, #5). With the hub using pumpd (PR B),
+on the Pi: a hub frozen 3 s into the production 20 s dose had the relay OFF 4957 ms later, while it
+was still frozen (before: ON until the hub was resumed); a killed hub, OFF at once (`it_engine` #3).
 _TODO (Pi):_ supervisor restart times for each child, 20 `kill -9` trials (DESIGN §6 #3), once the
 supervisor exists.
 
@@ -146,8 +148,10 @@ supervisor exists.
 - **Uno as ADC; resistive probe** (DESIGN §5). The probe reads 0 in air, so a pulled probe looks
   like very dry soil. We block on an exact 0, which may also block genuinely dry soil. A floating
   A0 read 409–446, which looks like wet soil, so a loose wire probably isn't detected.
-- **No supervisor yet.** Restarts, the heartbeat log and part of mechanism E's evidence depend on
-  it. The hub still runs pump control in-process (interim).
+- **pumpd killed or hung: relay latched (outstanding, hardware).** The hub uses pumpd, but if pumpd
+  itself dies or hangs nothing in software can switch the relay OFF. The supervisor restarts it, and
+  the relay must go OFF when its GPIO is not driven. Until that is verified on the bench, the system is
+  not safe for unattended physical operation.
 - **Durability depends on the SD card.** If the card reports a flush it didn't do, power loss can
   lose records we think are safe. Our ACK design fails toward "still locked out" in that case.
 - **One log file, replayed at every start.** Fine for weeks; a long-running device needs segments.
