@@ -102,7 +102,12 @@
 #define CFG_ENG_SOIL_NOISE          10      /* UNMEASURED placeholder */
 #define CFG_ENG_SOIL_RISE_MIN       30      /* UNMEASURED placeholder */
 #define CFG_ENG_MAX_INCONCLUSIVE    3       /* INCONCLUSIVE results in a row before lockout; placeholder */
-#define CFG_ENG_STALE_MS            5000    /* DESIGN §6 #4 target: fault noticed within 5 s */
+/* DESIGN §6 #4: a sensor fault logged in under 5 s, counted from the last good reading. The hub
+ * wakes at this deadline (eng_next_deadline_ns), so STALE is logged ~4.5 s after the last reading:
+ * 3 missed readings at the Uno's 1 Hz are tolerated (a 4.0 s gap), with 0.5 s of margin to the
+ * 5 s limit. 5000 measured 5.88-5.92 s on the Pi
+ * (hub woke up to 1 s late). Also the filters' max gap: a longer gap restarts them (E22). */
+#define CFG_ENG_STALE_MS            4500
 #define CFG_ENG_WARMUP_MS           30000   /* UNMEASURED */
 
 #endif

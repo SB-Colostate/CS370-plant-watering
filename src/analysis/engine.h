@@ -364,8 +364,19 @@ void eng_acknowledge(struct eng *e, uint64_t now_ns, struct eng_out *out);
 void eng_ack_saved(struct eng *e, uint64_t now_ns, struct eng_out *out);
 void eng_ack_committed(struct eng *e, uint64_t now_ns, struct eng_out *out);
 
-/* Call at least once per second. Drives the time-based rules. */
+/* Call at least once per second, and at eng_next_deadline_ns(). Drives the time-based rules. */
 void eng_tick(struct eng *e, uint64_t now_ns, struct eng_out *out);
+
+/* The earliest time after the engine's current time (the latest time any input gave it) at which
+ * eng_tick() could change something by itself: a sensor going stale, the warm-up or the dry dwell
+ * ending, the start-confirm / stop-grace / dose-overrun / cap timeouts, the verify window ending,
+ * a start leaving the rate limit or the 24 h window. 0 if nothing is pending.
+ * A nonzero result is always LATER than the engine's current time, so a caller that sleeps until
+ * it and then calls eng_tick() with a time at or after it gets a later deadline next time: an
+ * expired deadline can never wake the caller again (no busy loop). Deadlines that passed without
+ * changing anything (a dwell that ended while blocked) are not returned.
+ * Waking up only once a second, the hub noticed a stale sensor up to 1 s late (E14: 5.88 s). */
+uint64_t eng_next_deadline_ns(const struct eng *e);
 
 /* Reports from the pump-control layer: what actually happened, as opposed to what was requested.
  * "Started" is expected only in ENG_START_REQUESTED. A start the engine did not ask for, or a

@@ -36,12 +36,12 @@ TESTS   = $(BIN)/test_smoke $(BIN)/test_record $(BIN)/test_store $(BIN)/test_par
           $(BIN)/test_pump $(BIN)/test_verify $(BIN)/test_recovery $(BIN)/test_pumpctl \
           $(BIN)/test_pump_engine $(BIN)/test_pumpmsg $(BIN)/test_water_ack \
           $(BIN)/test_backoff $(BIN)/test_sockready $(BIN)/test_heartbeat \
-          $(BIN)/test_procstat $(BIN)/test_water_tick
+          $(BIN)/test_procstat $(BIN)/test_water_tick $(BIN)/test_deadline
 HELPERS = $(BIN)/mklog $(BIN)/mkevents $(BIN)/fakeuno $(BIN)/pumpcli $(BIN)/hubmsg $(BIN)/fakehub \
           $(BIN)/mkrecs $(BIN)/webpoke
 SCRIPTS = tests/it_plantctl.sh tests/it_pipeline.sh tests/it_plantctl_events.sh tests/it_engine.sh \
           tests/it_pumpd.sh tests/it_plantctl_ack.sh tests/it_supervisor.sh \
-          tests/it_hub_heartbeat.sh tests/it_sampler_heartbeat.sh tests/it_plantweb.sh
+          tests/it_hub_heartbeat.sh tests/it_sampler_heartbeat.sh tests/it_plantweb.sh tests/it_stale.sh
 
 .PHONY: all test asan clean eval
 
@@ -95,6 +95,7 @@ $(BIN)/test_blocks: $(OBJ)/tests/test_blocks.o $(ENGINE_OBJS)
 $(BIN)/test_watering: $(OBJ)/tests/test_watering.o $(ENGINE_OBJS)
 $(BIN)/test_pump: $(OBJ)/tests/test_pump.o $(ENGINE_OBJS)
 $(BIN)/test_verify: $(OBJ)/tests/test_verify.o $(ENGINE_OBJS)
+$(BIN)/test_deadline: $(OBJ)/tests/test_deadline.o $(ENGINE_OBJS)
 $(BIN)/test_recovery: $(OBJ)/tests/test_recovery.o $(ENGINE_OBJS)
 $(BIN)/test_pumpctl: $(OBJ)/tests/test_pumpctl.o $(PUMP_OBJS)
 $(BIN)/test_pump_engine: $(OBJ)/tests/test_pump_engine.o $(ENGINE_OBJS) $(PUMP_OBJS)

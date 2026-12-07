@@ -41,6 +41,11 @@ int water_on_sample(struct water *w, const struct record *r);
 /* Once per pass of the hub's loop (at least once a second). */
 int water_tick(struct water *w);
 
+/* Milliseconds until the engine's next deadline (eng_next_deadline_ns), rounded up so the loop
+ * wakes at or just after it; 0 if it has already passed; -1 if nothing is pending. The hub polls
+ * no longer than this, so a stale sensor is noticed on time instead of up to 1 s late. */
+int water_wake_ms(const struct water *w);
+
 /* On the way out, before store_close: pump OFF, and the engine told about it. */
 int water_close(struct water *w);
 
