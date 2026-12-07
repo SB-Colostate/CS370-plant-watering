@@ -28,17 +28,20 @@ PUMP_OBJS   = $(OBJ)/src/actuator/pump.o $(OBJ)/src/actuator/pump_sim.o
 PUMPD_OBJS  = $(OBJ)/src/pumpd/pumpmsg.o $(OBJ)/src/pumpd/client.o
 FILTER_OBJS = $(OBJ)/src/analysis/filters.o
 
-PROGS   = $(BIN)/plantctl $(BIN)/sampler $(BIN)/hub $(BIN)/pumpd
+PROGS   = $(BIN)/plantctl $(BIN)/sampler $(BIN)/hub $(BIN)/pumpd $(BIN)/supervisor $(BIN)/plantweb
 # evaluation helpers: `make eval`, not run by `make test`
 EVAL    = $(BIN)/bench_store
 TESTS   = $(BIN)/test_smoke $(BIN)/test_record $(BIN)/test_store $(BIN)/test_parse \
           $(BIN)/test_engine $(BIN)/test_filters $(BIN)/test_blocks $(BIN)/test_watering \
           $(BIN)/test_pump $(BIN)/test_verify $(BIN)/test_recovery $(BIN)/test_pumpctl \
           $(BIN)/test_pump_engine $(BIN)/test_pumpmsg $(BIN)/test_water_ack \
-          $(BIN)/test_water_tick
-HELPERS = $(BIN)/mklog $(BIN)/mkevents $(BIN)/fakeuno $(BIN)/pumpcli $(BIN)/hubmsg $(BIN)/fakehub
+          $(BIN)/test_backoff $(BIN)/test_sockready $(BIN)/test_heartbeat \
+          $(BIN)/test_procstat $(BIN)/test_water_tick
+HELPERS = $(BIN)/mklog $(BIN)/mkevents $(BIN)/fakeuno $(BIN)/pumpcli $(BIN)/hubmsg $(BIN)/fakehub \
+          $(BIN)/mkrecs $(BIN)/webpoke
 SCRIPTS = tests/it_plantctl.sh tests/it_pipeline.sh tests/it_plantctl_events.sh tests/it_engine.sh \
-          tests/it_pumpd.sh tests/it_plantctl_ack.sh
+          tests/it_pumpd.sh tests/it_plantctl_ack.sh tests/it_supervisor.sh \
+          tests/it_hub_heartbeat.sh tests/it_sampler_heartbeat.sh tests/it_plantweb.sh
 
 .PHONY: all test asan clean eval
 
@@ -47,6 +50,18 @@ all: $(PROGS)
 eval: $(EVAL)
 
 # Depend on the Makefile so a flag change rebuilds everything.
+# The commit the supervisor is built from, for its "kind=start" soak log line; "unknown" without
+# git or outside a checkout. $(OBJ)/gitrev changes only when it does, so a pull rebuilds the
+# supervisor and an old object never reports a stale commit.
+GIT_REV := $(shell (git rev-parse --short HEAD) 2>/dev/null || echo unknown)
+$(OBJ)/gitrev: FORCE
+	@mkdir -p $(dir $@)
+	@echo '$(GIT_REV)' | cmp -s - $@ || echo '$(GIT_REV)' > $@
+$(OBJ)/src/supervisor/supervisor.o: $(OBJ)/gitrev
+$(OBJ)/src/supervisor/supervisor.o: CFLAGS += -DGIT_REV='"$(GIT_REV)"'
+.PHONY: FORCE
+FORCE:
+
 $(OBJ)/%.o: %.c Makefile
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
@@ -63,11 +78,15 @@ $(BIN)/bench_store: $(OBJ)/tests/bench_store.o $(STORE_OBJS)
 $(BIN)/mklog:       $(OBJ)/tests/mklog.o $(STORE_OBJS)
 $(BIN)/mkevents:    $(OBJ)/tests/mkevents.o $(STORE_OBJS)
 $(BIN)/fakeuno:     $(OBJ)/tests/fakeuno.o
+$(BIN)/mkrecs:      $(OBJ)/tests/mkrecs.o $(STORE_OBJS)
+$(BIN)/webpoke:     $(OBJ)/tests/webpoke.o
 $(BIN)/hubmsg:      $(OBJ)/tests/hubmsg.o
 $(BIN)/fakehub:     $(OBJ)/tests/fakehub.o $(STORE_OBJS)
 $(BIN)/plantctl:    $(OBJ)/src/plantctl/plantctl.o $(STORE_OBJS) $(COMMON_OBJS) $(ENGINE_OBJS)
-$(BIN)/sampler:     $(OBJ)/src/sampler/sampler.o $(OBJ)/src/sampler/parse.o $(COMMON_OBJS)
+$(BIN)/sampler:     $(OBJ)/src/sampler/sampler.o $(OBJ)/src/sampler/parse.o \
+                    $(OBJ)/src/common/heartbeat.o $(COMMON_OBJS)
 $(BIN)/hub:         $(OBJ)/src/hub/hub.o $(OBJ)/src/hub/water.o $(OBJ)/src/actuator/pump_simfile.o \
+                    $(OBJ)/src/common/heartbeat.o \
                     $(STORE_OBJS) $(COMMON_OBJS) $(ENGINE_OBJS) $(PUMP_OBJS)
 $(BIN)/test_parse:  $(OBJ)/tests/test_parse.o $(OBJ)/src/sampler/parse.o
 $(BIN)/test_engine: $(OBJ)/tests/test_engine.o $(ENGINE_OBJS)
@@ -81,8 +100,17 @@ $(BIN)/test_pumpctl: $(OBJ)/tests/test_pumpctl.o $(PUMP_OBJS)
 $(BIN)/test_pump_engine: $(OBJ)/tests/test_pump_engine.o $(ENGINE_OBJS) $(PUMP_OBJS)
 $(BIN)/pumpd:       $(OBJ)/src/pumpd/pumpd.o $(OBJ)/src/pumpd/pumpmsg.o $(OBJ)/src/actuator/pump.o \
                     $(OBJ)/src/actuator/pump_simfile.o $(COMMON_OBJS)
+$(BIN)/supervisor:  $(OBJ)/src/supervisor/supervisor.o $(OBJ)/src/supervisor/backoff.o \
+                    $(OBJ)/src/supervisor/sockready.o $(OBJ)/src/supervisor/procstat.o $(COMMON_OBJS)
+$(BIN)/plantweb:    $(OBJ)/src/web/plantweb.o $(OBJ)/src/web/webstate.o $(OBJ)/src/web/webpage.o \
+                    $(OBJ)/src/common/heartbeat.o \
+                    $(STORE_OBJS) $(COMMON_OBJS) $(ENGINE_OBJS)
 $(BIN)/pumpcli:     $(OBJ)/tests/pumpcli.o $(PUMPD_OBJS) $(OBJ)/src/actuator/pump.o
 $(BIN)/test_pumpmsg: $(OBJ)/tests/test_pumpmsg.o $(PUMPD_OBJS)
+$(BIN)/test_backoff: $(OBJ)/tests/test_backoff.o $(OBJ)/src/supervisor/backoff.o
+$(BIN)/test_sockready: $(OBJ)/tests/test_sockready.o $(OBJ)/src/supervisor/sockready.o
+$(BIN)/test_procstat: $(OBJ)/tests/test_procstat.o $(OBJ)/src/supervisor/procstat.o
+$(BIN)/test_heartbeat: $(OBJ)/tests/test_heartbeat.o $(OBJ)/src/common/heartbeat.o
 $(BIN)/test_water_ack: $(OBJ)/tests/test_water_ack.o $(OBJ)/src/hub/water.o $(OBJ)/src/actuator/pump_simfile.o \
                     $(STORE_OBJS) $(COMMON_OBJS) $(ENGINE_OBJS) $(PUMP_OBJS)
 
