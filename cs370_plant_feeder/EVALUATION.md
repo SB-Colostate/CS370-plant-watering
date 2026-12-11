@@ -75,8 +75,12 @@ store benchmark (§5 D).
 | plantweb | 1,604 → 1,628 | +24 kB | 0.034 | 0.022 / 0.029 / 0.064 | 90.6 s |
 | **Total** | **7,468** | | **0.27** | | |
 
+![RSS and CPU per process over the 75 h soak](docs/evidence/soak-rss-cpu.png)
+
+*Plotted from `plant.log` (every status line for RSS; CPU per one-hour window). Dashed line: 48 h.*
+
 Against the targets (DESIGN §6 #7): total CPU 0.27 % (target < 10 %) and no RSS growth in four of
-five processes. plantweb grew 24 kB once and then stayed flat; it served 15,645 pages over the run
+five processes. plantweb grew 24 kB in two small steps (hours 0 and 33) and then stayed flat; it served 15,645 pages over the run
 (`dropped=537` connections closed before a full request, `not_found=39`). The system was idle the
 whole soak (no watering, pump simulated), so these are idle numbers; a loaded-CPU soak was not run.
 
@@ -107,9 +111,11 @@ Targets (DESIGN §6 #7): flat RSS (no growth trend) and total CPU < 10 % on the 
 
 ## 3. Domain metric
 
-**[Pi] Sensor-data continuity over the soak (the metric we could measure).** For an unattended
-plant waterer, the question is whether the device always has a fresh soil and reservoir reading to
-decide on. Over 75 h: 255,186 Uno frames parsed, **0 bad frames**, 0 dropped sends, and the
+**[Pi] Sustained sample rate with drop accounting, over the soak.** For an unattended plant
+waterer, the question is whether the device always has a fresh soil and reservoir reading to decide
+on. Every record carries a sequence number, so drops are counted, not guessed: the sampler sent
+510,372 readings, the hub received 510,372 and stored 510,379 records (the 7 extra are system
+events), 0 rejected, at a sustained 1.89 records/s. Over 75 h: 255,186 Uno frames parsed, **0 bad frames**, 0 dropped sends, and the
 longest time without a valid frame was **1,059 ms** (the Uno sends about once per second). The
 engine stayed `IDLE` with `blocks 0x00` the whole run: the probe never read 0 and the tank level
 stayed at 5.2 cm (`plantctl-status.txt`).
@@ -137,7 +143,7 @@ was never connected, by team decision, so this stays unmeasured.
 | Uno USB unplugged | cable pulled ~2 min, 2 practice runs | sampler exited 3 (0.52 s after the last frame); hub set `BLOCKS 0x03` (`SOIL_STALE`, `LEVEL_STALE`) exactly **4.500 s** after the last sample (`CFG_ENG_STALE_MS`); sampler retried with backoff 2→4→8→16→32→60 s; no watering possible while blocked | `practice-plant.log`, `practice-plantctl-tail.txt` seq 540–547 | **[Pi]** |
 | Uno replugged | cable back in | next restart (#7) read frames at once; blocks cleared to `0x00` within **2 ms** of `SAMPLER_RESTART`. Recovery time is bounded by the backoff in force (up to 60 s) | `practice-plantctl-tail.txt` seq 548–562 | **[Pi]** |
 | Pi rebooted | `sudo reboot` after practice | systemd user unit came back by itself 35.6 s after boot (`kind=start mono_ms=35630`), warm-up cleared 30 s later | `practice-plant.log` 15:38:12 | **[Pi]** |
-| Sensor unplugged *during* the soak | not repeated mid-soak: the unplug/replug was proven in the pre-soak trial above, and the 75 h soak was kept uninterrupted (`since_valid_ms` never above 1,059) | — | `soak-T0.txt`, `plant.log` | — |
+| Sensor unplugged *during* the soak | **missed.** The unplug was scheduled for T0+20h (`soak-T0.txt`) but not carried out, so the soak log itself has no injected fault (`since_valid_ms` never above 1,059). The same fault on the same build and hardware is in the pre-soak trial above | — | `soak-T0.txt`, `plant.log` | — |
 | Pump cap | **not performed** on hardware | — | — | — |
 | Power pulled mid-write | **not performed** (only the hand-made torn tail above) | — | — | — |
 
@@ -224,6 +230,9 @@ child (DESIGN §6 #3) were not run. The restart path is also covered by `it_supe
 
 ## 6. Limitations
 
+- **No injected fault inside the 48 h window.** The course requires one during the soak; ours was
+  scheduled at T0+20h and missed. The unplug and `kill -9` behaviour on this exact build is shown by
+  the pre-soak trial instead, which is weaker evidence than a fault inside the soak log.
 - **Fault trial size on the Pi.** The pre-soak trial ran each fault twice (sampler `kill -9`, Uno
   unplug/replug) plus a reboot, all passing, alongside the M3 torn-tail recovery. Power pulls, the
   pump cap and kills of the hub/pumpd are covered by the [SIM] integration tests; repeating each

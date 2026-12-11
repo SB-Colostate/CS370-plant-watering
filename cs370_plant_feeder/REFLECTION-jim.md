@@ -19,31 +19,37 @@ the Pi (killing the sampler, unplugging the Uno, rebooting), and everything reco
 What I'd do differently: get the hardware running earlier, so we'd have had time to repeat each
 fault many more times and to finish the real pump together.
 
-## Where Claude worked well
+## Where Claude worked well, and where it didn't
 
-- **Systems plumbing.** fork/exec/reap, `signalfd` shutdown, restart backoff, non-blocking
-  heartbeat pipes and `/proc` readers came out clean and tested, in small commits.
-- **Plans before code.** Having Claude Code write a plan, reviewing it, and only then letting it
-  write code caught design problems early (Episode 5: the socket-connect readiness check).
-- **Spotting risks I hadn't thought of.** The hub log replay vs. the 5 s heartbeat timeout
-  (Episode 8), and the probe reading 0 when unplugged (Episode 6).
-- **Reading evidence.** Going through `plant.log`, `uptime` and `get_throttled` instead of guessing
-  (Episode 7).
+It was strongest on systems plumbing (fork/exec/reap, `signalfd` shutdown, restart backoff,
+non-blocking heartbeat pipes, `/proc` readers), all in small tested commits, and at spotting risks
+I hadn't thought of, like the hub's log replay outlasting the 5 s heartbeat timeout (Episode 8).
+It was weakest when unchecked: drafts sometimes claimed more than the evidence showed (so "no
+invented measurements" went into CLAUDE.md and I checked every number), and left alone it planned
+big PRs and extra machinery I had to cut back to small, plain changes.
 
-## Where it didn't
+## Where it was most and least reliable against real hardware
 
-- **Hardware assumptions.** It called a floating A0 pin a working sensor and predicted the probe's
-  polarity backwards (Episodes 1, 3). Hardware facts have to come from my own measurements.
-- **Overconfidence and over-claiming.** Drafts sometimes stated things the evidence didn't support,
-  so I made "no invented measurements" a CLAUDE.md rule and checked every number myself.
-- **Scope creep.** Left alone it planned big PRs and extra machinery (e.g. a complex
-  transcript-saving hook); I had to keep cutting it back to small, plain changes.
+Most reliable when it had real evidence in front of it: a photo of the wiring (it spotted the wire
+in pin 8 instead of 7), `plant.log`, `uptime` and `get_throttled` output. Least reliable when it
+reasoned about hardware it couldn't see: it called a floating A0 pin a working sensor, and
+predicted the probe's polarity backwards from "most modules" (Episodes 1–3). Hardware facts had
+to come from my own measurements.
+
+## A bug the agent introduced that I caught
+
+For the supervisor's start order (PR #19), Claude Code planned to check that pumpd was ready by
+connecting to its Unix socket. pumpd accepts exactly one client and treats that connection as the
+hub's safety link, so the supervisor's test connection could have taken the hub's slot or looked
+like the hub to pumpd. I caught it reviewing the plan against `docs/pumpd.md` before any code was
+written, and it was changed to read `/proc/net/unix` and wait for the socket to be listening
+without connecting. Our tests would likely not have caught it, because they don't race the hub
+against the supervisor for that slot.
 
 ## Bugs caught
 
 - Unplugged probe looked like dry soil and would have triggered watering (now blocked on exact 0).
 - Pump inside the hub: a hub crash left the relay ON (fixed by moving pump control to `pumpd`).
-- Readiness check that would have taken pumpd's single client slot (fixed before merge, #19).
 - Startup heartbeat timeout too short for log replay on a Pi 3 (separate 30 s startup timeout).
 - A transcript committed to the public repo (removed with `git rm --cached`; now gitignored).
 
