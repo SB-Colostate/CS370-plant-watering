@@ -1,0 +1,14 @@
+data dir:   /home/jimmy/plant-data
+writer:     none (no hub holds LOCK)
+records:    510409 (last seq 510408)
+soil:       120 raw        seq 510407   age 5.2 s
+level:      5.2 cm         seq 510408   age 5.2 s
+last START: seq 0 at 2026-12-07 15:43:27
+last RECOVERED: none
+phase:      not logged since the last START
+blocks:     0x00 none (seq 72 at 2026-12-07 15:44:03)
+lockout:    none
+last diag:  none
+last water: none
+note:       no hub is running; phase and blocks are as last logged
+(plantctl status exit 0)

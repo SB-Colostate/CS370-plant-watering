@@ -152,7 +152,7 @@ Thresholds are tuned on episodes we **provoke on purpose**: dry pot, tube pulled
 
 ---
 
-## 8. Ownership map  **[TEAM — confirm with Sam]**
+## 8. Ownership map
 
 Updated at M3 to show who actually wrote each part. The M2 proposal had Sam on `src/store` and `src/hub`. For M3 they were written in Jim's Claude Code sessions, on Jim's instruction, and Sam reviews them.
 
@@ -165,7 +165,7 @@ Updated at M3 to show who actually wrote each part. The M2 proposal had Sam on `
 | CLI `plantctl` | Jim (with Claude Code) | M3 | read-only |
 | Supervisor (mechanism E): `src/supervisor` | Jim (with Claude Code) | M5: start/stop, logging, restarts, start order | restarts with backoff (1 s → 60 s, reset after stable uptime); first start in order pumpd → hub → sampler → plantweb, each of the first three waiting for the socket before it (bounded wait logged, never skipped); heartbeat watchdog (5 s, 30 s before the first heartbeat; hung child SIGKILLed and restarted); soak log `plant.log` (status per process every minute, start/exit/HUNG/restart lines). SIMULATED only (pumpd's `--sim` relay) |
 | Status page `plantweb`: `src/web` | Jim (with Claude Code) | M5 | read-only LAN page (port 8370), supervised, started last. Reads the log incrementally and rebuilds the engine state with the rules of `plantctl status`'s `engine_status`, copied into `src/web/webstate.c`: **Sam to review**, and to decide whether both should share one helper |
-| Evaluation scripts | — | not started | shared |
+| Soak tooling (`tools/soak.sh`, `docs/soak.md`) and evaluation | Jim (with Claude Code); docs: Sam (`sam/docs-*`) | M5 | 75 h soak run on the Pi Dec 7–10 |
 
 The non-owner reviews every diff.
 

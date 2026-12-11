@@ -1,0 +1,8 @@
+first line: t=2026-12-07T15:43:27.751 mono_ms=337732 kind=start pid=2032 backend=sim test_timings=0 rev=9cc2c20 dir=/home/jimmy/plant-data
+last line:  t=2026-12-10T18:42:43.066 mono_ms=270293047 kind=exit name=hub pid=2038 up_s=269955 how=exited:0 hung=0 then=stopping
+kind=start lines: 1
+kind=status lines: 22495
+kind=exit lines: 4
+kind=hung lines: 0
+kind=restart lines: 0
+test_timings=1 start lines (runs that don't count): 0

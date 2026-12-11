@@ -1,0 +1,4 @@
+2026-12-07 15:43:27 start: T0, plant-supervisor started (rev 9cc2c20)
+2026-12-07 15:44:42 start: checks passed (4 PASS, 1 warn)
+2026-12-10 18:42:42 end: since_T0=74h59m
+2026-12-10 18:42:45 end: unit stopped (1 PASS, 0 FAIL, 1 warn before collecting)

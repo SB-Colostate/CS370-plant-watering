@@ -1,27 +1,48 @@
 # EVALUATION.md — Fault Aware Self Watering Plant System
 
-> **DRAFT (2026-12-04).** Three kinds of results are kept apart, and each one is labelled:
+> **Final (2026-12-10).** Three kinds of results are kept apart, and each one is labelled:
 > - **[Pi]**: measured on the Raspberry Pi 3 with the real Uno and sensors.
 > - **[SIM]**: measured on a PC (x86_64, Kali Linux under WSL2, gcc 14) with the simulated pump.
 >   These test the logic and the method, not the Pi's timing or its SD card.
-> - **TODO (Pi)**: not measured yet. Nothing is filled in until it has been measured.
+> - **Not measured**: listed as such. Nothing is filled in unless it was measured.
 >
-> The 48-hour soak has not run yet, and the pump is still simulated.
+> **The soak ran on the Pi for 74 h 59 min** (2026-12-07 15:43 to 2026-12-10 18:42 MST, commit
+> `9cc2c20`, real Uno and sensors, pump SIMULATED via `pumpd --sim`). Evidence:
+> `docs/evidence/soak-2026-12-10/` (`plant.log`, `summary.txt`, `soak-T0.txt`, `soak-notes.txt`).
 >
-> **Pending (not measured, nothing claimed):** the 48 h soak; the soak heartbeats and CPU/RSS over
-> time (need the supervisor); sample-to-storage latency on the Pi; every fault injection on the
-> real hardware (Uno unplugged, power pulled, pump cap, supervisor `kill -9` trials); diagnosis
-> accuracy with real water; the store benchmark on the Pi's SD card. The only [Pi] numbers below
-> are from the M3 pipeline runs on Oct 29.
+> **Not measured (nothing claimed):** diagnosis accuracy with real water (the pump never ran);
+> the Uno-unplug fault during the soak (scheduled at T0+20h, not performed); power-pull trials;
+> pump-cap trials on hardware; supervisor `kill -9` restart-time trials on the Pi; a
+> sample-to-storage latency distribution on the Pi.
 
 The plan these measurements answer is `DESIGN.md` §6. The failure modes are in `DESIGN.md` §7.
 
 ## 1. Latency and timing
 
-**Sample-to-storage latency (DESIGN §6 #1).** _TODO (Pi):_ the distribution (p50/p90/p99/max)
-from the sampler's `CLOCK_MONOTONIC` stamp to the record being durable, idle and under
-`stress-ng --cpu 4`. The record already carries the sampler's `mono_ns`. The durable time comes
-from the store's sync stamps, or from an instrumented run.
+**Sample-to-storage latency (DESIGN §6 #1). Not measured as a distribution.** The record carries
+the sampler's `mono_ns`, but we did not build the instrumented run that stamps the durable time per
+record. What we have instead is the batched-sync behaviour over the whole soak (below) and the
+store benchmark (§5 D).
+
+**[Pi] Soak timing, 75 h idle (`plant.log`, hub and sampler heartbeats):**
+- Throughput: 510,379 records at 1.89 records/s (soil + level every ~1.06 s), 25,519 batched
+  `fdatasync` calls (0.095/s, about one per 20 records), `received=510372 rejected=0`.
+- Slowest batched sync, as it rose over the run (`max_sync_us` is a running maximum):
+
+| Time (MST) | Syncs so far | `max_sync_us` |
+|---|---|---|
+| Dec 7 15:44 (T0+1 min) | 6 | 6,635 |
+| Dec 7 16:19 | 205 | 18,780 |
+| Dec 7 17:37 | 647 | 22,676 |
+| Dec 8 00:37 | 3,029 | 51,752 |
+| Dec 9 15:39 (T0+47.9 h) | 16,313 | **975,974** |
+
+  One sync took about 1 s, once, in 25,519. That is the SD card, not the CPU (load average 0.08).
+  Batching kept it off the sample path: the sampler never went more than 1,059 ms without a valid
+  frame and dropped nothing (`send_drops=0`).
+- Heartbeats: every child's `hb_age_ms` stayed ≤ 1,002 ms (median ~500 ms) in all 4,499 status
+  rounds, against the 5 s watchdog. Status rounds came every 60.000 ± 0.006 s, so the supervisor's
+  poll loop never stalled.
 
 **[Pi] M3 pipeline, 2026-10-29, commit 55b55db** (`docs/evidence/m3-demo-2026-10-29.txt`):
 - 45 s run: sampler `sent=86 send_drops=0 bad_frames=0`, hub `received=86 rejected=0`.
@@ -36,8 +57,23 @@ from the store's sync stamps, or from an instrumented run.
 
 ## 2. Resource footprint
 
-_TODO (Pi):_ CPU % and RSS for each process at steady state and over the whole soak, plotted from
-the soak log. No numbers yet: nothing has run on the Pi.
+**[Pi] Soak, 75 h, one pid per process for the whole run (no restarts).** CPU % is
+Δ`cpu_ms`/Δ`mono_ms` over the whole run; "hourly" is the range over 74 one-hour windows. RSS is
+`VmRSS` sampled every minute (4,499 samples per process).
+
+| Process | RSS first → last (kB) | RSS range | CPU % overall | CPU % hourly (min / median / max) | CPU time total |
+|---|---|---|---|---|---|
+| hub | 1,456 → 1,456 | flat | 0.070 | 0.067 / 0.070 / 0.071 | 187.8 s |
+| pumpd (`--sim`) | 1,432 → 1,432 | flat | 0.061 | 0.057 / 0.061 / 0.064 | 163.8 s |
+| sampler | 1,416 → 1,416 | flat | 0.056 | 0.054 / 0.056 / 0.057 | 151.7 s |
+| supervisor | 1,536 → 1,536 | flat | 0.044 | 0.042 / 0.044 / 0.046 | 119.9 s |
+| plantweb | 1,604 → 1,628 | +24 kB | 0.034 | 0.022 / 0.029 / 0.064 | 90.6 s |
+| **Total** | **7,468** | | **0.27** | | |
+
+Against the targets (DESIGN §6 #7): total CPU 0.27 % (target < 10 %) and no RSS growth in four of
+five processes. plantweb grew 24 kB once and then stayed flat; it served 15,645 pages over the run
+(`dropped=537` connections closed before a full request, `not_found=39`). The system was idle the
+whole soak (no watering, pump simulated), so these are idle numbers; a loaded-CPU soak was not run.
 
 **Where each soak number comes from.** The supervisor appends to `DIR/plant.log` (one key=value
 line per record; `src/supervisor/supervisor.c`): a `kind=status` line per process every minute,
@@ -64,12 +100,20 @@ Targets (DESIGN §6 #7): flat RSS (no growth trend) and total CPU < 10 % on the 
 **[SIM]** For scale only: an idle `hub` with no sampler held `VmRSS` at 1408 kB, sampled at 0, 10,
 20 and 30 s (Dec 4). No growth shows over 30 s. A real check needs 48 h.
 
-## 3. Domain metric: diagnosis accuracy
+## 3. Domain metric
 
-_TODO (Pi):_ at least 5 provoked episodes of each case (dry pot and water, tube pulled from the
+**[Pi] Sensor-data continuity over the soak (the metric we could measure).** For an unattended
+plant waterer, the question is whether the device always has a fresh soil and reservoir reading to
+decide on. Over 75 h: 255,186 Uno frames parsed, **0 bad frames**, 0 dropped sends, and the
+longest time without a valid frame was **1,059 ms** (the Uno sends about once per second). The
+engine stayed `IDLE` with `blocks 0x00` the whole run: the probe never read 0 and the tank level
+stayed at 5.2 cm (`plantctl-status.txt`).
+
+**Diagnosis accuracy: not measured.** The plan was at least 5 provoked episodes of each case (dry pot and water, tube pulled from the
 pot, inlet lifted from the tank, probe pulled from the soil), labelled by hand and compared with
 the engine's `DIAG`. This needs the pump. Until then the verification logic has only been tested
-on synthetic inputs (`tests/test_verify.c`), which is not an accuracy measurement.
+on synthetic inputs (`tests/test_verify.c`), which is not an accuracy measurement. The real pump
+was never connected, by team decision, so this stays unmeasured.
 
 ## 4. Fault injection
 
@@ -83,9 +127,20 @@ on synthetic inputs (`tests/test_verify.c`), which is not an accuracy measuremen
 | Probe out of soil | a single soil reading of exactly 0 | `BLOCKS 0x39` logged right after the 0 (watering blocked); cleared by the 5th good reading | `it_engine.sh` #4 | [SIM] |
 | Garbage / unauthorized ACKs | 8 malformed ACKs, 5 bad datagrams; an ACK from another uid | rejected and counted, nothing logged, lockout kept | `it_plantctl_ack.sh` #5, #15 (PR #10) | [SIM] |
 | ACK whose `fdatasync` failed | ACK bytes in the log without `ACK_SAVED`, then restart | still locked out | `test_water_ack.c` (PR #9) | [SIM] |
-| Sensor unplugged 10 min | _TODO (Pi):_ unplug the Uno's USB during the soak | | | |
-| Pump cap | _TODO (Pi):_ cap lowered for the test, 10 trials (DESIGN §6 #3b) | | | |
-| Power pulled mid-write | _TODO (Pi):_ 20 trials (DESIGN §6 #2) | | | |
+| 75 h unattended run | none (soak) | 0 exits, 0 hangs, 0 restarts until the planned stop; every child exited 0 on SIGTERM | `plant.log` last 4 lines, `summary.txt` | **[Pi]** |
+| Sensor unplugged 10 min | **not performed** (scheduled at T0+20h; no `note`/`fault` line in the log, `since_valid_ms` never above 1,059) | — | `soak-T0.txt` schedule | — |
+| Pump cap | **not performed** on hardware | — | — | — |
+| Power pulled mid-write | **not performed** (only the hand-made torn tail above) | — | — | — |
+
+**Log excerpt, clean stop at the end of the soak** (`plant.log`, [Pi]):
+```
+t=2026-12-10T18:42:27.752 ... kind=status name=hub pid=2038 running=1 up_s=269939 restarts=0 rss_kb=1456 cpu_ms=187830 hb_age_ms=505 hb=hub pid=2038 received=510372 rejected=0 records=510379 syncs=25519 max_sync_us=975974 phase=IDLE
+t=2026-12-10T18:42:43.056 ... kind=exit name=sampler pid=2039 up_s=269955 how=exited:0 hung=0 then=stopping
+t=2026-12-10T18:42:43.056 ... kind=exit name=plantweb pid=2040 up_s=269955 how=exited:0 hung=0 then=stopping
+t=2026-12-10T18:42:43.061 ... kind=exit name=pumpd pid=2037 up_s=269955 how=exited:0 hung=0 then=stopping
+t=2026-12-10T18:42:43.066 ... kind=exit name=hub pid=2038 up_s=269955 how=exited:0 hung=0 then=stopping
+```
+The stop order (sampler and plantweb first, pumpd, then the hub) is the reverse of the start order.
 
 ## 5. Mechanism comparisons
 
@@ -126,8 +181,8 @@ Takeaway from the PC: batching costs nothing for most appends and puts the sync 
 in 50. A sync on every record is about 1 ms per sample idle and several ms loaded, with tails near
 100 ms. That's why only the records whose loss could cause harm (intent, diagnosis, lockout, ACK,
 ACK_SAVED) are durable. An earlier run on the same machine had an idle durable p99 of 71 ms, so
-these numbers are noisy. _TODO (Pi):_ the same runs on the Pi's SD card. That's the comparison
-that counts, and the SD card could look very different.
+these numbers are noisy. The Pi soak backs the choice: with batching, one ~1 s SD-card sync in 25,519 never delayed
+sampling (§1). A per-record sync on that card would have put that stall on a sample.
 
 ### E: process isolation
 
@@ -136,11 +191,19 @@ until the next start (`it_engine` #3). With pump control in `pumpd`, a hung hub 
 about 5 s, and a killed hub after about 0.5 s (`it_pumpd` #4, #5). With the hub using pumpd (PR B),
 on the Pi: a hub frozen 3 s into the production 20 s dose had the relay OFF 4957 ms later, while it
 was still frozen (before: ON until the hub was resumed); a killed hub, OFF at once (`it_engine` #3).
-_TODO (Pi):_ supervisor restart times for each child, 20 `kill -9` trials (DESIGN §6 #3), once the
-supervisor exists.
+Supervisor restart times on the Pi (20 `kill -9` trials, DESIGN §6 #3): **not measured.** The
+restart path is covered by `it_supervisor` [SIM] (kill -9 → `kind=exit` + `kind=restart`; SIGSTOP →
+`kind=hung` with the last heartbeat), but the soak itself had no restarts to time.
 
 ## 6. Limitations
 
+- **Faults not injected on the Pi.** The Uno unplug (scheduled mid-soak), power pulls, pump cap and
+  `kill -9` restart trials were not run on hardware. Fault behaviour is shown by the [SIM]
+  integration tests only, apart from the M3 torn-tail recovery.
+- **Idle soak only.** Nothing watered and no CPU load was applied during the soak, so CPU/RSS are
+  idle figures. Loaded-CPU timing exists only from the PC benchmark.
+- **No per-record latency distribution on the Pi.** We report the running maximum sync time, not
+  p50/p90/p99 from the device.
 - **Pump simulated.** No real water has been moved, so the diagnosis results and the pump timing
   are untested on hardware.
 - **Placeholders.** Every `CFG_ENG_*` threshold marked `UNMEASURED` (soil bands, tank distances,

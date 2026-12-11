@@ -6,7 +6,8 @@ and one review of Sam's work.
 
 > Note: Episodes 1–4 happened in a Claude chat session with desktop control during M2 bring-up,
 > not a Claude Code CLI session, so they do not appear in my .jsonl transcripts.
-> Episodes from M3 on will be in Claude Code.
+> Episodes from M3 on are from Claude Code sessions (in my `.jsonl` transcripts on Canvas) and
+> from Claude chat sessions I used to plan and review those Claude Code sessions.
 
 ---
 
@@ -48,6 +49,64 @@ Uno is only the soil ADC.
 
 ---
 
-## Episode 5: _(M3: rejected diff — TODO)_
+## Episode 5: Startup-order diff changed before it went in (rejected/modified diff)
+**Date:** 2026-12-05 · **Milestone:** M5 · **PR:** #19 (`jim/supervisor-start-order`)
+**What I asked:** Have the supervisor start pumpd → hub → sampler in order, each waiting until
+the one before is ready.
+**What the agent proposed:** Wait for readiness by *connecting* to each child's Unix socket.
+**Why I didn't take it:** pumpd only accepts one client and treats the hub connection as the
+safety link (hub silence → relay OFF). A test connection from the supervisor could take that slot
+or look like the hub to pumpd. The plan was changed to read `/proc/net/unix` and wait for the
+socket to be *listening*, without connecting, with a bounded wait that is logged and never
+skipped.
+**Lesson:** The agent's "obvious" readiness check was fine in general but wrong for *our*
+protocol. Reviewing the plan against pumpd's rules (docs/pumpd.md) before code saved a bug that
+the tests probably wouldn't have caught.
 
-## Episode 6: _(Review of Sam's work — TODO)_
+## Episode 6: Reviewing Sam's PR #4 (review of partner's work)
+**Date:** 2026-11-22 · **Milestone:** M4
+**What I did:** Used Claude to clone and build Sam's PR #4 (~6,500 lines, 34 files: watering
+engine, in-hub pump, simulators), run its tests, and check it against CLAUDE.md and the course
+guide. I checked each finding before it went into my review.
+**What we found:**
+- The resistive probe reads 0 both dry and unplugged, but the engine only checked the 1023 rail,
+  so an unplugged probe would look bone dry and trigger watering. (Now blocked on an exact 0,
+  `it_engine.sh` #4.)
+- Pump control inside the hub meant a hub crash left the relay ON. This led to pump control moving
+  into its own process, `pumpd`, with the hub-silence cutoff.
+- An unclearable lockout state (fixed later with `plantctl ack`, PRs #9/#10) and a flaky
+  integration test.
+- Good parts I called out too: clean build, unit tests passing, simulation labelled, constants in
+  `config.h`.
+**What I rejected from the AI side:** an early draft of my review over-claimed a few things
+(e.g. a count of canceled meetings) and read too harsh; I had it fact-check against the actual
+git history and chat before sending, and asked for the PR to be split into small PRs, filters first.
+**Lesson:** The AI is good at reading a big diff fast, but I'm the one who has to stand behind the
+review, so every claim got checked against the repo first.
+
+## Episode 7: "Did the soak die?" (debugging with hardware evidence)
+**Date:** 2026-12-09 · **Milestone:** M5
+**What happened:** My SSH session to the Pi dropped right after `tools/soak.sh start` and I
+assumed the soak had shut down. Instead of guessing, I had Claude walk me through reading the
+evidence on the Pi: `find` for `plant.log`, `tail`, `uptime`, `vcgencmd get_throttled`.
+**Evidence:** `up 2 days, 2:01` (no reboot), `throttled=0x0` (no undervoltage), `up_s=179700`,
+`restarts=0`, same PIDs 2032–2040 as at the start, flat RSS.
+**Conclusion:** Nothing had died. The soak runs as a systemd user unit, so losing SSH didn't
+touch it; only my network/Tailscale session dropped. The soak went on to 74 h 59 min.
+**Lesson:** Read the device's own logs before concluding anything. The same check on Dec 10
+also showed the planned T0+20h Uno-unplug fault was never done (no `note`/`fault` line,
+`since_valid_ms` ≤ 1,059), so EVALUATION.md reports it as not performed instead of claiming it.
+
+## Episode 8: Compressing the M5 roadmap into one night (revised plan)
+**Date:** 2026-12-05/06 · **Milestone:** M5
+**Original plan:** ~25 small PRs across tracks (heartbeat, supervisor, soak log, log rotation,
+fd-leak check, crash-trial script, boot service, GPIO, calibration).
+**Revised plan:** To start the 48 h soak the next day, I cut it to what the soak needed:
+heartbeat helper, supervisor skeleton, restarts with backoff, start order, hub and sampler
+heartbeats, watchdog, soak log, systemd unit + runbook, plus the read-only `plantweb` page added to
+the supervisor *before* the soak so it was soaked too. Deferred: log rotation (48 h at 1 line/min
+is ~2–5 MB), fd-leak test, crash-trial script, GPIO.
+**AI pushback I kept:** Claude flagged that the hub replays the whole log at start, which on a
+Pi 3 could take longer than the 5 s heartbeat timeout and get it killed in a loop. We added a
+separate 30 s startup timeout, marked as an estimate until measured on the Pi.
+**Outcome:** The soak started Dec 7 15:43 and ran 74 h 59 min with 0 restarts and 0 hangs.

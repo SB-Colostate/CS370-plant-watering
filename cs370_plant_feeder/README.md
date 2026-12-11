@@ -11,19 +11,22 @@ changed since M2), `PROBLEM.md`, `docs/engine-hub-integration.md`, `docs/pumpd.m
 > **Status (Dec 2026).** The pump is **simulated**: pump control drives a file (`pump.sim`) instead
 > of a relay. Every `CFG_ENG_*` threshold in
 > `src/common/config.h` marked `UNMEASURED` is a placeholder until calibrated on the real pot.
-> The steps below were run on x86_64 Linux (Kali WSL2, gcc 14). **Not yet verified on a clean Pi.**
+> The steps below were developed on x86_64 Linux (Kali WSL2, gcc 14) and run on the Pi 3 (Raspberry
+> Pi OS 64-bit, kernel 6.18, aarch64), where the full system ran a **75-hour soak** (Dec 7–10, 2026;
+> `docs/evidence/soak-2026-12-10/`, results in `EVALUATION.md`).
 
 ### What works now, and what is still waiting
 
 | Works now (tested on x86_64 with the simulated pump; `make test` passes) | Waiting on integration (Jim's areas, or both of us) |
 |---|---|
-| Uno → `sampler` → `hub` → `plant.plog` pipeline. This part also ran on the Pi at M3 (Oct 29). | **Supervisor** (built in M5, simulated): restarts, heartbeat watchdog, soak log. Still to validate on the Pi with the real Uno (Jim). |
+| Uno → `sampler` → `hub` → `plant.plog` pipeline. This part also ran on the Pi at M3 (Oct 29). | **Supervisor** (M5): restarts, heartbeat watchdog, soak log. Ran 75 h on the Pi with the real Uno (Dec 7–10), 0 restarts. Restart trials on the Pi not run. |
 | Store: CRC records, torn-tail recovery, batched and durable syncs | **GPIO relay backend** for pump control. Only the simulated relay (`pump.sim`) exists. |
 | Watering engine: blocks, dry dwell, verification with both sensors, lockouts, restart replay | **Fail-OFF relay**: if `pumpd` is killed or hangs, the relay keeps its last state. Not safe unattended until a relay that goes OFF when control is lost is verified on hardware. |
-| Pump control in `pumpd`, its own process: 10-minute cap, hub-silence cutoff; the hub talks to it over a socket and never touches the relay | The 48 h soak, power-pull trials and everything else on the Pi (both of us) |
+| Pump control in `pumpd`, its own process: 10-minute cap, hub-silence cutoff; the hub talks to it over a socket and never touches the relay | Power-pull, Uno-unplug and pump-cap trials on the Pi (the 48 h soak itself is done) |
 | `plantctl status` / `tail`; `ack` in open PRs #9 and #10 | Calibrating every `UNMEASURED` threshold on the real pot and tank (both of us) |
 
-The engine, `pumpd` and `plantctl` have **not** run on the Pi yet.
+The whole system (supervisor, hub with the engine, `pumpd --sim`, sampler, plantweb) ran on the Pi
+for the soak. Only the relay is still simulated.
 
 ## Hardware as built
 
@@ -39,6 +42,14 @@ The Uno sends one line per second: `SOIL,<0-1023>,DIST,<cm>`.
 
 ## From a clean Pi
 
+0. Set up the Pi:
+   - Flash **Raspberry Pi OS (64-bit)** with Raspberry Pi Imager. In Imager's settings set the
+     hostname (ours is `plantpi`), a user, Wi-Fi, and **enable SSH**.
+   - Boot, then `ssh <user>@<hostname>.local`.
+   - Optional remote access (we used it so both partners could reach the Pi):
+     `curl -fsSL https://tailscale.com/install.sh | sh && sudo tailscale up`, then
+     `ssh <user>@<tailscale-ip>` from any device on the tailnet.
+   - Use a proper 5 V 2.5 A supply; check `vcgencmd get_throttled` prints `0x0`.
 1. Packages (compiler, make, `flock` for the tests):
    ```sh
    sudo apt update
@@ -101,7 +112,7 @@ supervisor and a fail-OFF relay circuit cover that (outstanding, hardware).
 | `src/hub/` | receives samples, writes the log, runs the engine (`water.c`) |
 | `src/analysis/` | watering engine: filters, blocks, dry detection, verification, lockouts, restart replay |
 | `src/actuator/` | pump control: 10-minute hard cap, hub-silence cutoff, simulated relay |
-| `src/pumpd/` | pump control as its own process (not yet used by the hub; see `docs/pumpd.md`) |
+| `src/pumpd/` | pump control as its own process; the hub sends it START/STOP over a socket (`docs/pumpd.md`) |
 | `src/plantctl/` | read-only status and log viewer; `ack` (PR #10) |
 | `tests/` | unit tests (`test_*.c`) and integration scripts (`it_*.sh`) |
 | `arduino/`, `tools/` | Uno firmware; M2 bring-up script (Python, not part of the product) |
@@ -109,10 +120,10 @@ supervisor and a fail-OFF relay circuit cover that (outstanding, hardware).
 ## Run it for real (soak)
 
 The 48-hour soak runs everything under the supervisor as a systemd user service, pump SIMULATED:
-`docs/soak.md` (quick path: `tools/soak.sh install`, `preflight`, `practice`, `start`). Not run on
-the Pi yet.
+`docs/soak.md` (quick path: `tools/soak.sh install`, `preflight`, `practice`, `start`, and at the
+end `tools/soak.sh end`, which stops the unit and collects the evidence folder). Ran on the Pi
+Dec 7–10, 2026 for 74 h 59 min. Afterwards: `systemctl --user disable plant-supervisor`.
 
 ## Not built yet
 
 The GPIO relay backend, power-pull trials. No commands are listed for them on purpose.
-The 48-hour soak has its steps (above) but has not been run yet.

@@ -1,0 +1,31 @@
+t0_epoch=1796683407
+T0: Mon  7 Dec 15:43:27 MST 2026
+
+$ git log -1
+commit 9cc2c20871f457e6fac6fde9fef81c9eb0f9e4e8
+Merge: 9460a55 da3a535
+Author: SB-Colostate <sam.berman@colostate.edu>
+Date:   Mon Dec 7 13:39:38 2026 -0500
+
+    Merge pull request #31 from SB-Colostate/jim/soak-ready
+    
+    M5: soak ready: tools/soak.sh, runbook on main, required Uno unplug fault
+
+$ git status --short   (empty = no local changes)
+
+$ df -h ~
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/mmcblk0p2   57G  5.9G   49G  11% /
+
+$ uname -a
+Linux plantpi 6.18.50+rpt-rpi-v8 #1 SMP PREEMPT Debian 1:6.18.50-1+rpt1 (2026-09-11) aarch64 GNU/Linux
+
+== schedule (T0 = Mon Dec 07 15:43)
+  Tue Dec 08 03:43  T0+12h  check-in:      tools/soak.sh check
+  Tue Dec 08 11:43  T0+20h  fault:         tools/soak.sh fault-unplug
+  Tue Dec 08 11:53  T0+20h10 fault ends:    tools/soak.sh fault-replug
+  Tue Dec 08 15:43  T0+24h  check-in:      tools/soak.sh check
+  Wed Dec 09 03:43  T0+36h  check-in:      tools/soak.sh check
+  Wed Dec 09 15:43  T0+48h  end:           tools/soak.sh end
+  Anything else you notice: tools/soak.sh note "text".
+  No make, make test, git pull or preflight until the end (soak.md).

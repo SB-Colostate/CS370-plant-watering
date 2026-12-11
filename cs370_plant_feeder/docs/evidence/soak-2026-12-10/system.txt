@@ -1,0 +1,4 @@
+Linux plantpi 6.18.50+rpt-rpi-v8 #1 SMP PREEMPT Debian 1:6.18.50-1+rpt1 (2026-09-11) aarch64 GNU/Linux
+ 18:42:48 up 3 days,  3:04,  3 users,  load average: 0.08, 0.02, 0.01
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/mmcblk0p2   57G  6.0G   49G  11% /
