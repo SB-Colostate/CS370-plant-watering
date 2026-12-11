@@ -15,8 +15,9 @@ watering engine, pumpd, ACK, docs and the evaluation draft), setting up Tailscal
 reach the Pi, and moving to small PRs that we each reviewed made it work well. Sam's engine and
 pumpd are what make the system fault-aware, and his store benchmark is the basis of §5 in
 EVALUATION.md. What I'd do differently: get the hardware
-running earlier, so the fault trials (Uno unplug, power pull, `kill -9` timing) fit in before the
-deadline. They didn't, and EVALUATION.md says so.
+running earlier, so there was time for full fault trials. We did kill the sampler, unplug the Uno
+and reboot the Pi in practice runs right before the soak, and all of it recovered on its own, but
+power pulls and 20-trial timing didn't fit, and EVALUATION.md says so.
 
 ## Where Claude worked well
 

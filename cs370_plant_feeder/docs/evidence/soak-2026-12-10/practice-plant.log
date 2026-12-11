@@ -1,0 +1,71 @@
+t=2026-12-07T15:17:54.871 mono_ms=93876680 kind=start pid=344552 backend=sim test_timings=0 rev=9cc2c20 dir=/home/jimmy/plant-data
+t=2026-12-07T15:18:54.872 mono_ms=93936680 kind=status name=pumpd pid=344554 running=1 up_s=60 restarts=0 rss_kb=1420 cpu_ms=30 hb_age_ms=899 hb=pumpd pid=344554 state=OFF hub=up runs=0 rejected=0 protocol_errors=0 drops=0 drops_while_on=0
+t=2026-12-07T15:18:54.872 mono_ms=93936681 kind=status name=hub pid=344555 running=1 up_s=59 restarts=0 rss_kb=1472 cpu_ms=30 hb_age_ms=922 hb=hub pid=344555 received=110 rejected=0 records=286 syncs=6 max_sync_us=7527 phase=IDLE
+t=2026-12-07T15:18:54.872 mono_ms=93936681 kind=status name=sampler pid=344556 running=1 up_s=59 restarts=0 rss_kb=1400 cpu_ms=30 hb_age_ms=917 hb=sampler pid=344556 frames_ok=55 bad_frames=0 sent=110 send_drops=0 since_valid_ms=765
+t=2026-12-07T15:18:54.873 mono_ms=93936681 kind=status name=plantweb pid=344557 running=1 up_s=59 restarts=0 rss_kb=1604 cpu_ms=10 hb_age_ms=918 hb=plantweb pid=344557 records=286 clients=0 accepted=4 requests=4 pages=3 not_found=1 dropped=0
+t=2026-12-07T15:18:54.873 mono_ms=93936681 kind=status name=supervisor pid=344552 running=1 up_s=60 restarts=0 rss_kb=1528 cpu_ms=60
+t=2026-12-07T15:19:10.080 mono_ms=93951889 kind=exit name=sampler pid=344556 up_s=75 how=signal:9 hung=0 then=restart_in_ms:1000
+t=2026-12-07T15:19:11.079 mono_ms=93952888 kind=restart name=sampler pid=344612 restart=1
+t=2026-12-07T15:19:25.972 mono_ms=93967781 kind=exit name=sampler pid=344612 up_s=14 how=exited:3 hung=0 then=restart_in_ms:2000
+t=2026-12-07T15:19:27.974 mono_ms=93969783 kind=restart name=sampler pid=344626 restart=2
+t=2026-12-07T15:19:27.977 mono_ms=93969785 kind=exit name=sampler pid=344626 up_s=0 how=exited:3 hung=0 then=restart_in_ms:4000
+t=2026-12-07T15:19:31.979 mono_ms=93973787 kind=restart name=sampler pid=344627 restart=3
+t=2026-12-07T15:19:31.983 mono_ms=93973792 kind=exit name=sampler pid=344627 up_s=0 how=exited:3 hung=0 then=restart_in_ms:8000
+t=2026-12-07T15:19:39.985 mono_ms=93981793 kind=restart name=sampler pid=344634 restart=4
+t=2026-12-07T15:19:39.989 mono_ms=93981797 kind=exit name=sampler pid=344634 up_s=0 how=exited:3 hung=0 then=restart_in_ms:16000
+t=2026-12-07T15:19:54.871 mono_ms=93996680 kind=status name=pumpd pid=344554 running=1 up_s=119 restarts=0 rss_kb=1420 cpu_ms=70 hb_age_ms=816 hb=pumpd pid=344554 state=OFF hub=up runs=0 rejected=0 protocol_errors=0 drops=0 drops_while_on=0
+t=2026-12-07T15:19:54.872 mono_ms=93996680 kind=status name=hub pid=344555 running=1 up_s=119 restarts=0 rss_kb=1472 cpu_ms=70 hb_age_ms=849 hb=hub pid=344555 received=166 rejected=0 records=344 syncs=10 max_sync_us=7527 phase=IDLE
+t=2026-12-07T15:19:54.872 mono_ms=93996680 kind=status name=sampler pid=0 running=0 restarts=4
+t=2026-12-07T15:19:54.872 mono_ms=93996681 kind=status name=plantweb pid=344557 running=1 up_s=119 restarts=0 rss_kb=1608 cpu_ms=30 hb_age_ms=849 hb=plantweb pid=344557 records=344 clients=0 accepted=17 requests=17 pages=16 not_found=1 dropped=0
+t=2026-12-07T15:19:54.872 mono_ms=93996681 kind=status name=supervisor pid=344552 running=1 up_s=120 restarts=0 rss_kb=1528 cpu_ms=90
+t=2026-12-07T15:19:55.990 mono_ms=93997799 kind=restart name=sampler pid=344650 restart=5
+t=2026-12-07T15:19:55.995 mono_ms=93997803 kind=exit name=sampler pid=344650 up_s=0 how=exited:3 hung=0 then=restart_in_ms:32000
+t=2026-12-07T15:20:27.996 mono_ms=94029805 kind=restart name=sampler pid=344726 restart=6
+t=2026-12-07T15:20:28.970 mono_ms=94030778 kind=exit name=sampler pid=344726 up_s=0 how=exited:0 hung=0 then=stopping
+t=2026-12-07T15:20:28.971 mono_ms=94030779 kind=exit name=plantweb pid=344557 up_s=154 how=exited:0 hung=0 then=stopping
+t=2026-12-07T15:20:28.974 mono_ms=94030782 kind=exit name=pumpd pid=344554 up_s=154 how=exited:0 hung=0 then=stopping
+t=2026-12-07T15:20:28.978 mono_ms=94030786 kind=exit name=hub pid=344555 up_s=154 how=exited:0 hung=0 then=stopping
+t=2026-12-07T15:29:02.491 mono_ms=94544300 kind=start pid=344847 backend=sim test_timings=0 rev=9cc2c20 dir=/home/jimmy/plant-data
+t=2026-12-07T15:30:02.492 mono_ms=94604301 kind=status name=pumpd pid=344849 running=1 up_s=60 restarts=0 rss_kb=1424 cpu_ms=30 hb_age_ms=903 hb=pumpd pid=344849 state=OFF hub=up runs=0 rejected=0 protocol_errors=0 drops=0 drops_while_on=0
+t=2026-12-07T15:30:02.493 mono_ms=94604301 kind=status name=hub pid=344850 running=1 up_s=59 restarts=0 rss_kb=1456 cpu_ms=30 hb_age_ms=927 hb=hub pid=344850 received=110 rejected=0 records=482 syncs=6 max_sync_us=7884 phase=IDLE
+t=2026-12-07T15:30:02.493 mono_ms=94604301 kind=status name=sampler pid=344851 running=1 up_s=59 restarts=0 rss_kb=1416 cpu_ms=30 hb_age_ms=921 hb=sampler pid=344851 frames_ok=55 bad_frames=0 sent=110 send_drops=0 since_valid_ms=600
+t=2026-12-07T15:30:02.493 mono_ms=94604302 kind=status name=plantweb pid=344852 running=1 up_s=59 restarts=0 rss_kb=1608 cpu_ms=30 hb_age_ms=917 hb=plantweb pid=344852 records=482 clients=0 accepted=12 requests=12 pages=12 not_found=0 dropped=0
+t=2026-12-07T15:30:02.494 mono_ms=94604302 kind=status name=supervisor pid=344847 running=1 up_s=60 restarts=0 rss_kb=1540 cpu_ms=60
+t=2026-12-07T15:30:17.685 mono_ms=94619493 kind=exit name=sampler pid=344851 up_s=75 how=signal:9 hung=0 then=restart_in_ms:1000
+t=2026-12-07T15:30:18.685 mono_ms=94620494 kind=restart name=sampler pid=344909 restart=1
+t=2026-12-07T15:30:37.461 mono_ms=94639269 kind=exit name=sampler pid=344909 up_s=18 how=exited:3 hung=0 then=restart_in_ms:2000
+t=2026-12-07T15:30:39.462 mono_ms=94641271 kind=restart name=sampler pid=344925 restart=2
+t=2026-12-07T15:30:39.467 mono_ms=94641275 kind=exit name=sampler pid=344925 up_s=0 how=exited:3 hung=0 then=restart_in_ms:4000
+t=2026-12-07T15:30:43.468 mono_ms=94645276 kind=restart name=sampler pid=344932 restart=3
+t=2026-12-07T15:30:43.472 mono_ms=94645281 kind=exit name=sampler pid=344932 up_s=0 how=exited:3 hung=0 then=restart_in_ms:8000
+t=2026-12-07T15:30:51.474 mono_ms=94653282 kind=restart name=sampler pid=344933 restart=4
+t=2026-12-07T15:30:51.478 mono_ms=94653287 kind=exit name=sampler pid=344933 up_s=0 how=exited:3 hung=0 then=restart_in_ms:16000
+t=2026-12-07T15:31:02.492 mono_ms=94664301 kind=status name=pumpd pid=344849 running=1 up_s=120 restarts=0 rss_kb=1424 cpu_ms=70 hb_age_ms=820 hb=pumpd pid=344849 state=OFF hub=up runs=0 rejected=0 protocol_errors=0 drops=0 drops_while_on=0
+t=2026-12-07T15:31:02.493 mono_ms=94664301 kind=status name=hub pid=344850 running=1 up_s=119 restarts=0 rss_kb=1456 cpu_ms=70 hb_age_ms=858 hb=hub pid=344850 received=174 rejected=0 records=548 syncs=11 max_sync_us=12754 phase=IDLE
+t=2026-12-07T15:31:02.493 mono_ms=94664301 kind=status name=sampler pid=0 running=0 restarts=4
+t=2026-12-07T15:31:02.493 mono_ms=94664301 kind=status name=plantweb pid=344852 running=1 up_s=119 restarts=0 rss_kb=1612 cpu_ms=50 hb_age_ms=849 hb=plantweb pid=344852 records=548 clients=0 accepted=25 requests=25 pages=25 not_found=0 dropped=0
+t=2026-12-07T15:31:02.493 mono_ms=94664302 kind=status name=supervisor pid=344847 running=1 up_s=120 restarts=0 rss_kb=1540 cpu_ms=80
+t=2026-12-07T15:31:07.480 mono_ms=94669288 kind=restart name=sampler pid=344950 restart=5
+t=2026-12-07T15:31:07.484 mono_ms=94669293 kind=exit name=sampler pid=344950 up_s=0 how=exited:3 hung=0 then=restart_in_ms:32000
+t=2026-12-07T15:31:39.486 mono_ms=94701295 kind=restart name=sampler pid=344951 restart=6
+t=2026-12-07T15:31:39.491 mono_ms=94701299 kind=exit name=sampler pid=344951 up_s=0 how=exited:3 hung=0 then=restart_in_ms:60000
+t=2026-12-07T15:32:02.492 mono_ms=94724301 kind=status name=pumpd pid=344849 running=1 up_s=180 restarts=0 rss_kb=1424 cpu_ms=110 hb_age_ms=736 hb=pumpd pid=344849 state=OFF hub=up runs=0 rejected=0 protocol_errors=0 drops=0 drops_while_on=0
+t=2026-12-07T15:32:02.492 mono_ms=94724301 kind=status name=hub pid=344850 running=1 up_s=179 restarts=0 rss_kb=1456 cpu_ms=90 hb_age_ms=774 hb=hub pid=344850 received=174 rejected=0 records=548 syncs=11 max_sync_us=12754 phase=IDLE
+t=2026-12-07T15:32:02.493 mono_ms=94724301 kind=status name=sampler pid=0 running=0 restarts=6
+t=2026-12-07T15:32:02.493 mono_ms=94724301 kind=status name=plantweb pid=344852 running=1 up_s=179 restarts=0 rss_kb=1612 cpu_ms=90 hb_age_ms=780 hb=plantweb pid=344852 records=548 clients=0 accepted=37 requests=37 pages=37 not_found=0 dropped=0
+t=2026-12-07T15:32:02.493 mono_ms=94724302 kind=status name=supervisor pid=344847 running=1 up_s=180 restarts=0 rss_kb=1540 cpu_ms=100
+t=2026-12-07T15:32:39.492 mono_ms=94761301 kind=restart name=sampler pid=345138 restart=7
+t=2026-12-07T15:32:40.387 mono_ms=94762195 kind=exit name=plantweb pid=344852 up_s=217 how=exited:0 hung=0 then=stopping
+t=2026-12-07T15:32:40.388 mono_ms=94762197 kind=exit name=pumpd pid=344849 up_s=217 how=exited:0 hung=0 then=stopping
+t=2026-12-07T15:32:40.391 mono_ms=94762199 kind=exit name=sampler pid=345138 up_s=0 how=exited:0 hung=0 then=stopping
+t=2026-12-07T15:32:40.398 mono_ms=94762206 kind=exit name=hub pid=344850 up_s=217 how=exited:0 hung=0 then=stopping
+t=2026-12-07T15:38:12.720 mono_ms=35630 kind=start pid=1246 backend=sim test_timings=0 rev=9cc2c20 dir=/home/jimmy/plant-data
+t=2026-12-07T15:39:25.650 mono_ms=95630 kind=status name=pumpd pid=1266 running=1 up_s=59 restarts=0 rss_kb=1428 cpu_ms=40 hb_age_ms=743 hb=pumpd pid=1266 state=OFF hub=up runs=0 rejected=0 protocol_errors=0 drops=0 drops_while_on=0
+t=2026-12-07T15:39:25.650 mono_ms=95631 kind=status name=hub pid=1269 running=1 up_s=59 restarts=0 rss_kb=1472 cpu_ms=40 hb_age_ms=827 hb=hub pid=1269 received=128 rejected=0 records=701 syncs=6 max_sync_us=732355 phase=IDLE
+t=2026-12-07T15:39:25.650 mono_ms=95631 kind=status name=sampler pid=1276 running=1 up_s=59 restarts=0 rss_kb=1416 cpu_ms=30 hb_age_ms=785 hb=sampler pid=1276 frames_ok=64 bad_frames=1 sent=128 send_drops=0 since_valid_ms=992
+t=2026-12-07T15:39:25.650 mono_ms=95631 kind=status name=plantweb pid=1277 running=1 up_s=59 restarts=0 rss_kb=1524 cpu_ms=0 hb_age_ms=783 hb=plantweb pid=1277 records=701 clients=0 accepted=0 requests=0 pages=0 not_found=0 dropped=0
+t=2026-12-07T15:39:25.650 mono_ms=95631 kind=status name=supervisor pid=1246 running=1 up_s=60 restarts=0 rss_kb=1536 cpu_ms=60
+t=2026-12-07T15:39:26.000 mono_ms=95981 kind=exit name=plantweb pid=1277 up_s=60 how=exited:0 hung=0 then=stopping
+t=2026-12-07T15:39:26.001 mono_ms=95981 kind=exit name=sampler pid=1276 up_s=60 how=exited:0 hung=0 then=stopping
+t=2026-12-07T15:39:26.004 mono_ms=95985 kind=exit name=pumpd pid=1266 up_s=60 how=exited:0 hung=0 then=stopping
+t=2026-12-07T15:39:26.005 mono_ms=95986 kind=exit name=hub pid=1269 up_s=60 how=exited:0 hung=0 then=stopping

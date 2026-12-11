@@ -10,10 +10,14 @@
 > `9cc2c20`, real Uno and sensors, pump SIMULATED via `pumpd --sim`). Evidence:
 > `docs/evidence/soak-2026-12-10/` (`plant.log`, `summary.txt`, `soak-T0.txt`, `soak-notes.txt`).
 >
+> **Fault injection on the Pi** was done in the practice runs right before the soak (Dec 7,
+> same commit, real Uno): `kill -9` of the sampler, Uno USB unplugged and replugged, and a reboot
+> (§4). Evidence: `practice-plant.log`, `practice-plantctl-tail.txt` in the same folder.
+>
 > **Not measured (nothing claimed):** diagnosis accuracy with real water (the pump never ran);
-> the Uno-unplug fault during the soak (scheduled at T0+20h, not performed); power-pull trials;
-> pump-cap trials on hardware; supervisor `kill -9` restart-time trials on the Pi; a
-> sample-to-storage latency distribution on the Pi.
+> the second Uno unplug scheduled *during* the soak (T0+20h, not performed); power-pull trials;
+> pump-cap trials on hardware; 20-trial `kill -9` timing (2 trials only); a sample-to-storage
+> latency distribution on the Pi.
 
 The plan these measurements answer is `DESIGN.md` §6. The failure modes are in `DESIGN.md` §7.
 
@@ -128,7 +132,11 @@ was never connected, by team decision, so this stays unmeasured.
 | Garbage / unauthorized ACKs | 8 malformed ACKs, 5 bad datagrams; an ACK from another uid | rejected and counted, nothing logged, lockout kept | `it_plantctl_ack.sh` #5, #15 (PR #10) | [SIM] |
 | ACK whose `fdatasync` failed | ACK bytes in the log without `ACK_SAVED`, then restart | still locked out | `test_water_ack.c` (PR #9) | [SIM] |
 | 75 h unattended run | none (soak) | 0 exits, 0 hangs, 0 restarts until the planned stop; every child exited 0 on SIGTERM | `plant.log` last 4 lines, `summary.txt` | **[Pi]** |
-| Sensor unplugged 10 min | **not performed** (scheduled at T0+20h; no `note`/`fault` line in the log, `since_valid_ms` never above 1,059) | — | `soak-T0.txt` schedule | — |
+| Sampler killed | `kill -9` of the sampler, 2 practice runs | supervisor logged `how=signal:9` and restarted it **999 ms and 1,000 ms** later (the 1 s first backoff); hub logged `SAMPLER_RESTART`; pump stayed OFF | `practice-plant.log` 15:19:10, 15:30:17 | **[Pi]** |
+| Uno USB unplugged | cable pulled ~2 min, 2 practice runs | sampler exited 3 (0.52 s after the last frame); hub set `BLOCKS 0x03` (`SOIL_STALE`, `LEVEL_STALE`) exactly **4.500 s** after the last sample (`CFG_ENG_STALE_MS`); sampler retried with backoff 2→4→8→16→32→60 s; no watering possible while blocked | `practice-plant.log`, `practice-plantctl-tail.txt` seq 540–547 | **[Pi]** |
+| Uno replugged | cable back in | next restart (#7) read frames at once; blocks cleared to `0x00` within **2 ms** of `SAMPLER_RESTART`. Recovery time is bounded by the backoff in force (up to 60 s) | `practice-plantctl-tail.txt` seq 548–562 | **[Pi]** |
+| Pi rebooted | `sudo reboot` after practice | systemd user unit came back by itself 35.6 s after boot (`kind=start mono_ms=35630`), warm-up cleared 30 s later | `practice-plant.log` 15:38:12 | **[Pi]** |
+| Sensor unplugged 10 min *during* the soak | **not performed** (scheduled at T0+20h; no `note`/`fault` line in the soak log, `since_valid_ms` never above 1,059) | — | `soak-T0.txt` schedule | — |
 | Pump cap | **not performed** on hardware | — | — | — |
 | Power pulled mid-write | **not performed** (only the hand-made torn tail above) | — | — | — |
 
@@ -141,6 +149,23 @@ t=2026-12-10T18:42:43.061 ... kind=exit name=pumpd pid=2037 up_s=269955 how=exit
 t=2026-12-10T18:42:43.066 ... kind=exit name=hub pid=2038 up_s=269955 how=exited:0 hung=0 then=stopping
 ```
 The stop order (sampler and plantweb first, pumpd, then the hub) is the reverse of the start order.
+
+**Log excerpt, Uno unplug and replug in practice** ([Pi], `plantctl tail` on the practice log):
+```
+ 546  2026-12-07 15:30:36  94638.752  level   5.6 cm          <- last frame before the unplug
+ 547  2026-12-07 15:30:41  94643.252  system  BLOCKS 0x03     <- SOIL_STALE|LEVEL_STALE, +4.500 s
+ 548  2026-12-07 15:32:39  94761.307  system  SAMPLER_RESTART pid=345138   <- after replug
+ 562  2026-12-07 15:32:39  94761.309  system  BLOCKS 0x00     <- watering allowed again
+```
+and from `practice-plant.log`:
+```
+t=2026-12-07T15:30:17.685 kind=exit name=sampler pid=344851 up_s=75 how=signal:9 hung=0 then=restart_in_ms:1000
+t=2026-12-07T15:30:18.685 kind=restart name=sampler pid=344909 restart=1
+t=2026-12-07T15:30:37.461 kind=exit name=sampler pid=344909 up_s=18 how=exited:3 hung=0 then=restart_in_ms:2000
+t=2026-12-07T15:31:39.491 kind=exit name=sampler pid=344951 up_s=0 how=exited:3 hung=0 then=restart_in_ms:60000
+t=2026-12-07T15:32:39.492 kind=restart name=sampler pid=345138 restart=7
+```
+The simulated pump logged only `OFF` through all of this (`pump.sim.log`).
 
 ## 5. Mechanism comparisons
 
@@ -191,15 +216,17 @@ until the next start (`it_engine` #3). With pump control in `pumpd`, a hung hub 
 about 5 s, and a killed hub after about 0.5 s (`it_pumpd` #4, #5). With the hub using pumpd (PR B),
 on the Pi: a hub frozen 3 s into the production 20 s dose had the relay OFF 4957 ms later, while it
 was still frozen (before: ON until the hub was resumed); a killed hub, OFF at once (`it_engine` #3).
-Supervisor restart times on the Pi (20 `kill -9` trials, DESIGN §6 #3): **not measured.** The
-restart path is covered by `it_supervisor` [SIM] (kill -9 → `kind=exit` + `kind=restart`; SIGSTOP →
+**[Pi]** Supervisor restart time after `kill -9` of the sampler: 999 ms and 1,000 ms in two
+practice trials, i.e. the configured first backoff (1 s) plus about 1 ms. The planned 20 trials per
+child (DESIGN §6 #3) were not run. The restart path is also covered by `it_supervisor` [SIM] (kill -9 → `kind=exit` + `kind=restart`; SIGSTOP →
 `kind=hung` with the last heartbeat), but the soak itself had no restarts to time.
 
 ## 6. Limitations
 
-- **Faults not injected on the Pi.** The Uno unplug (scheduled mid-soak), power pulls, pump cap and
-  `kill -9` restart trials were not run on hardware. Fault behaviour is shown by the [SIM]
-  integration tests only, apart from the M3 torn-tail recovery.
+- **Few fault trials on the Pi.** On hardware we ran 2 sampler `kill -9`s, 2 Uno unplug/replugs
+  and a reboot (practice, Dec 7), plus the M3 torn-tail recovery. The unplug scheduled during the
+  soak, power pulls, the pump cap and kills of the hub/pumpd were only tested in [SIM], and 2
+  trials are not a distribution.
 - **Idle soak only.** Nothing watered and no CPU load was applied during the soak, so CPU/RSS are
   idle figures. Loaded-CPU timing exists only from the PC benchmark.
 - **No per-record latency distribution on the Pi.** We report the running maximum sync time, not
