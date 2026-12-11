@@ -74,15 +74,16 @@ guide. I checked each finding before it went into my review.
   `it_engine.sh` #4.)
 - Pump control inside the hub meant a hub crash left the relay ON. This led to pump control moving
   into its own process, `pumpd`, with the hub-silence cutoff.
-- An unclearable lockout state (fixed later with `plantctl ack`, PRs #9/#10) and a flaky
-  integration test.
-- Good parts I called out too: clean build, unit tests passing, simulation labelled, constants in
-  `config.h`.
-**What I rejected from the AI side:** an early draft of my review over-claimed a few things
-(e.g. a count of canceled meetings) and read too harsh; I had it fact-check against the actual
-git history and chat before sending, and asked for the PR to be split into small PRs, filters first.
-**Lesson:** The AI is good at reading a big diff fast, but I'm the one who has to stand behind the
-review, so every claim got checked against the repo first.
+- A lockout had no way to be cleared yet (Sam added `plantctl ack` in PRs #9/#10) and one
+  integration test was timing-sensitive.
+- What the PR did well: clean build, unit tests passing, simulation clearly labelled, constants
+  in `config.h`, and a solid engine design that the rest of the project was built around.
+**What I rejected from the AI side:** an early draft of my review was too long and too blunt in
+tone for a teammate. I had it check every point against the actual diff and tests, keep only what
+was useful, and suggest splitting the PR into smaller ones (filters first) so it was easier to
+review. Sam took the points on board: the probe check, `pumpd` and `plantctl ack` all landed.
+**Lesson:** The AI is good at reading a big diff fast, but the review is mine, so every point was
+checked against the repo first and written to help, not to criticize.
 
 ## Episode 7: "Did the soak die?" (debugging with hardware evidence)
 **Date:** 2026-12-09 · **Milestone:** M5

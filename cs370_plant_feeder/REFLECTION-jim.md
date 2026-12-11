@@ -8,10 +8,13 @@ engine, pump control in its own process (`pumpd`), a read-only status page, and 
 restarts children and kills hung ones. The highlight was the final soak: 74 h 59 min on the Pi
 with the real sensors, 0 restarts, 0 hangs, flat memory, ~0.27 % total CPU and 0 bad frames.
 
-The hardest part wasn't the code. I ended up buying and wiring all the hardware, which was first
-planned as Sam's, and coordinating with a remote partner was slow at times. Splitting ownership
-clearly (me: hardware, sampler, store, hub, supervisor, soak; Sam: engine, pumpd, ACK, docs) and
-moving to small PRs with real reviews made it work. What I'd do differently: get the hardware
+The hardest part wasn't the code, it was working across two locations: I had the hardware in
+person and Sam worked remotely, so a lot of his work had to be built and tested without the real
+sensors. Splitting ownership clearly (me: hardware, sampler, store, hub, supervisor, soak; Sam:
+watering engine, pumpd, ACK, docs and the evaluation draft), setting up Tailscale so Sam could
+reach the Pi, and moving to small PRs that we each reviewed made it work well. Sam's engine and
+pumpd are what make the system fault-aware, and his store benchmark is the basis of §5 in
+EVALUATION.md. What I'd do differently: get the hardware
 running earlier, so the fault trials (Uno unplug, power pull, `kill -9` timing) fit in before the
 deadline. They didn't, and EVALUATION.md says so.
 
