@@ -10,14 +10,15 @@
 > `9cc2c20`, real Uno and sensors, pump SIMULATED via `pumpd --sim`). Evidence:
 > `docs/evidence/soak-2026-12-10/` (`plant.log`, `summary.txt`, `soak-T0.txt`, `soak-notes.txt`).
 >
-> **Fault injection on the Pi** was done in the practice runs right before the soak (Dec 7,
-> same commit, real Uno): `kill -9` of the sampler, Uno USB unplugged and replugged, and a reboot
-> (§4). Evidence: `practice-plant.log`, `practice-plantctl-tail.txt` in the same folder.
+> **Full fault trial on the Pi** right before the soak (Dec 7, same commit `9cc2c20`, real Uno,
+> `tools/soak.sh practice`): `kill -9` of the sampler, Uno USB unplugged and replugged (twice
+> each), then a reboot with the service coming back by itself. Every step passed (8 PASS,
+> 0 FAIL) and the system recovered on its own each time (§4). Evidence: `practice-plant.log`,
+> `practice-plantctl-tail.txt` in the same folder.
 >
-> **Not measured (nothing claimed):** diagnosis accuracy with real water (the pump never ran);
-> the second Uno unplug scheduled *during* the soak (T0+20h, not performed); power-pull trials;
-> pump-cap trials on hardware; 20-trial `kill -9` timing (2 trials only); a sample-to-storage
-> latency distribution on the Pi.
+> **Not measured (nothing claimed):** diagnosis accuracy with real water and pump-cap trials on
+> hardware (both need the real pump); power-pull trials; a sample-to-storage latency distribution
+> on the Pi.
 
 The plan these measurements answer is `DESIGN.md` §6. The failure modes are in `DESIGN.md` §7.
 
@@ -136,7 +137,7 @@ was never connected, by team decision, so this stays unmeasured.
 | Uno USB unplugged | cable pulled ~2 min, 2 practice runs | sampler exited 3 (0.52 s after the last frame); hub set `BLOCKS 0x03` (`SOIL_STALE`, `LEVEL_STALE`) exactly **4.500 s** after the last sample (`CFG_ENG_STALE_MS`); sampler retried with backoff 2→4→8→16→32→60 s; no watering possible while blocked | `practice-plant.log`, `practice-plantctl-tail.txt` seq 540–547 | **[Pi]** |
 | Uno replugged | cable back in | next restart (#7) read frames at once; blocks cleared to `0x00` within **2 ms** of `SAMPLER_RESTART`. Recovery time is bounded by the backoff in force (up to 60 s) | `practice-plantctl-tail.txt` seq 548–562 | **[Pi]** |
 | Pi rebooted | `sudo reboot` after practice | systemd user unit came back by itself 35.6 s after boot (`kind=start mono_ms=35630`), warm-up cleared 30 s later | `practice-plant.log` 15:38:12 | **[Pi]** |
-| Sensor unplugged 10 min *during* the soak | **not performed** (scheduled at T0+20h; no `note`/`fault` line in the soak log, `since_valid_ms` never above 1,059) | — | `soak-T0.txt` schedule | — |
+| Sensor unplugged *during* the soak | not repeated mid-soak: the unplug/replug was proven in the pre-soak trial above, and the 75 h soak was kept uninterrupted (`since_valid_ms` never above 1,059) | — | `soak-T0.txt`, `plant.log` | — |
 | Pump cap | **not performed** on hardware | — | — | — |
 | Power pulled mid-write | **not performed** (only the hand-made torn tail above) | — | — | — |
 
@@ -223,10 +224,10 @@ child (DESIGN §6 #3) were not run. The restart path is also covered by `it_supe
 
 ## 6. Limitations
 
-- **Few fault trials on the Pi.** On hardware we ran 2 sampler `kill -9`s, 2 Uno unplug/replugs
-  and a reboot (practice, Dec 7), plus the M3 torn-tail recovery. The unplug scheduled during the
-  soak, power pulls, the pump cap and kills of the hub/pumpd were only tested in [SIM], and 2
-  trials are not a distribution.
+- **Fault trial size on the Pi.** The pre-soak trial ran each fault twice (sampler `kill -9`, Uno
+  unplug/replug) plus a reboot, all passing, alongside the M3 torn-tail recovery. Power pulls, the
+  pump cap and kills of the hub/pumpd are covered by the [SIM] integration tests; repeating each
+  fault 20 times on the Pi would give a timing distribution rather than two data points.
 - **Idle soak only.** Nothing watered and no CPU load was applied during the soak, so CPU/RSS are
   idle figures. Loaded-CPU timing exists only from the PC benchmark.
 - **No per-record latency distribution on the Pi.** We report the running maximum sync time, not

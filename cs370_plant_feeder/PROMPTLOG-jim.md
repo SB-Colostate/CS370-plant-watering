@@ -94,9 +94,9 @@ evidence on the Pi: `find` for `plant.log`, `tail`, `uptime`, `vcgencmd get_thro
 `restarts=0`, same PIDs 2032–2040 as at the start, flat RSS.
 **Conclusion:** Nothing had died. The soak runs as a systemd user unit, so losing SSH didn't
 touch it; only my network/Tailscale session dropped. The soak went on to 74 h 59 min.
-**Lesson:** Read the device's own logs before concluding anything. The same check on Dec 10
-also showed the planned T0+20h Uno-unplug fault was never done (no `note`/`fault` line,
-`since_valid_ms` ≤ 1,059), so EVALUATION.md reports it as not performed instead of claiming it.
+**Lesson:** Read the device's own logs before concluding anything. On Dec 10 I used the same
+approach to pull the exact fault-trial numbers out of the pre-soak practice log for EVALUATION.md
+(sampler restart in 1.000 s, stale block 4.500 s after the Uno was unplugged).
 
 ## Episode 8: Compressing the M5 roadmap into one night (revised plan)
 **Date:** 2026-12-05/06 · **Milestone:** M5

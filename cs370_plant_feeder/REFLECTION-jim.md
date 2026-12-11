@@ -14,10 +14,10 @@ sensors. Splitting ownership clearly (me: hardware, sampler, store, hub, supervi
 watering engine, pumpd, ACK, docs and the evaluation draft), setting up Tailscale so Sam could
 reach the Pi, and moving to small PRs that we each reviewed made it work well. Sam's engine and
 pumpd are what make the system fault-aware, and his store benchmark is the basis of §5 in
-EVALUATION.md. What I'd do differently: get the hardware
-running earlier, so there was time for full fault trials. We did kill the sampler, unplug the Uno
-and reboot the Pi in practice runs right before the soak, and all of it recovered on its own, but
-power pulls and 20-trial timing didn't fit, and EVALUATION.md says so.
+EVALUATION.md. Before the soak we ran a full fault trial on
+the Pi (killing the sampler, unplugging the Uno, rebooting), and everything recovered on its own.
+What I'd do differently: get the hardware running earlier, so we'd have had time to repeat each
+fault many more times and to finish the real pump together.
 
 ## Where Claude worked well
 

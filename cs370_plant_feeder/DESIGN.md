@@ -154,14 +154,18 @@ Thresholds are tuned on episodes we **provoke on purpose**: dry pot, tube pulled
 
 ## 8. Ownership map
 
-Updated at M3 to show who actually wrote each part. The M2 proposal had Sam on `src/store` and `src/hub`. For M3 they were written in Jim's Claude Code sessions, on Jim's instruction, and Sam reviews them.
+Final split. Jim, who had the hardware in person, took the parts that touch it directly; Sam, working remotely, took the watering engine and pump control, which could be built and tested in simulation. Each partner reviewed the other's PRs.
 
 | Area | Written by (M3) | Status | Notes |
 |---|---|---|---|
 | Hardware, wiring, Uno firmware (`arduino/`) | Jim | done (M2) | in-person; owns all physical integration |
 | Sampler: `src/sampler` (both Uno sensors) | Jim (with Claude Code) | M3 | serial tty |
-| Storage layer (mechanism D): `src/store` | Jim (with Claude Code); Sam reviews | M3 | originally proposed for Sam |
-| Hub: `src/hub` (receive + store only; no state machine yet) | Jim (with Claude Code); Sam reviews | M3 | analysis engine still proposed for Sam |
+| Storage layer (mechanism D): `src/store` | Jim (with Claude Code); Sam reviews | M3 | |
+| Hub: `src/hub` (receive + store) | Jim (with Claude Code); Sam reviews | M3 | engine hookup in `water.c` by Sam |
+| Watering engine: `src/analysis` (filters, decisions, verification, lockouts) and `src/hub/water.c` | Sam; Jim reviews | M4–M5 | the fault-aware core: blocks, dry dwell, two-sensor verification, restart replay |
+| Pump control: `src/pumpd`, `src/actuator` | Sam; Jim reviews | M5 | 10-min cap, hub-silence cutoff, relay OFF before listening |
+| `plantctl status` / `ack`, stale detection | Sam; Jim reviews | M5 | lockout acknowledgment (PRs #9/#10) |
+| Store benchmark (`tests/bench_store.c`), EVALUATION draft, README/DESIGN docs | Sam | M5 | basis of EVALUATION §5 |
 | CLI `plantctl` | Jim (with Claude Code) | M3 | read-only |
 | Supervisor (mechanism E): `src/supervisor` | Jim (with Claude Code) | M5: start/stop, logging, restarts, start order | restarts with backoff (1 s → 60 s, reset after stable uptime); first start in order pumpd → hub → sampler → plantweb, each of the first three waiting for the socket before it (bounded wait logged, never skipped); heartbeat watchdog (5 s, 30 s before the first heartbeat; hung child SIGKILLed and restarted); soak log `plant.log` (status per process every minute, start/exit/HUNG/restart lines). SIMULATED only (pumpd's `--sim` relay) |
 | Status page `plantweb`: `src/web` | Jim (with Claude Code) | M5 | read-only LAN page (port 8370), supervised, started last. Reads the log incrementally and rebuilds the engine state with the rules of `plantctl status`'s `engine_status`, copied into `src/web/webstate.c`: **Sam to review**, and to decide whether both should share one helper |
@@ -190,7 +194,7 @@ The problem, the users, and the mechanisms (**E** and **D**) are unchanged. The 
 | Capacitive soil sensor | **Resistive probe from the kit** | On hand and verified working at M2. The project runs about a month, so corrosion is managed by powering the probe only during reads. The memo's risk (readings reliable enough to diagnose from) still applies; calibration on the real pot and mix is unchanged. |
 | ADS1115 or MCP3008 ADC (to be ordered) | **Arduino Uno as a USB ADC** | The Uno from the kit gave us a working analog path for M2 with no new parts. It sends raw readings only; **all decisions stay on the Pi**. **[TEAM]** confirm with the TA, or switch to an MCP3008 if the Uno isn't allowed. |
 | Raspberry Pi 5 | **Raspberry Pi 3** | Budget: the Pi 3 was the more affordable option. The design fits either board, and nothing depends on Pi 5-only features. At 2 Hz of sensor data the Pi 3 has plenty of headroom; the cost is slower on-device builds. |
-| Pump and/or solenoid valves | **Pump only** (on order; simulated until it arrives) | One actuator is enough for one pot per device. **[TEAM]** confirm whether Sam's build uses a valve. |
+| Pump and/or solenoid valves | **Pump only** (on order; simulated until it arrives) | One actuator is enough for one pot per device. |
 | No run-time limit stated | **Hard 10-minute cap per pump run** | Backs up the memo's rule that a hung process must never leave water running (§3). |
 
 
